@@ -3,17 +3,17 @@
 // ─────────────────────────────────────────────
 // CORE IMPORTS
 // ─────────────────────────────────────────────
-const express    = require('express');
-const cors       = require('cors');
-const admin      = require('firebase-admin');
-const mongoose   = require('mongoose');
+const express     = require('express');
+const cors        = require('cors');
+const admin       = require('firebase-admin');
+const mongoose    = require('mongoose');
 const compression = require('compression');
-const rateLimit  = require('express-rate-limit');
-const helmet     = require('helmet');
-const https      = require('https');
-const http       = require('http');
-const path       = require('path');
-const { Server } = require('socket.io');
+const rateLimit   = require('express-rate-limit');
+const helmet      = require('helmet');
+const https       = require('https');
+const http        = require('http');
+const path        = require('path');
+const { Server }  = require('socket.io');
 require('dotenv').config();
 
 const Blog        = require('./models/Blog');
@@ -21,25 +21,25 @@ const LiveChat    = require('./models/LiveChat');
 const LiveRequest = require('./models/LiveRequest');
 const LiveAgent   = require('./models/LiveAgent');
 const { isAdmin } = require('./middleware/firebaseAuth');
-const { setLiveIO }                  = require('./services/liveSocketHub');
-const { startLiveOfferTimeoutJob }   = require('./jobs/liveOfferTimeoutJob');
-const { startFirestoreLiveBridge }   = require('./jobs/firestoreLiveBridge');
+const { setLiveIO }                = require('./services/liveSocketHub');
+const { startLiveOfferTimeoutJob } = require('./jobs/liveOfferTimeoutJob');
+const { startFirestoreLiveBridge } = require('./jobs/firestoreLiveBridge');
 
 // ─────────────────────────────────────────────
 // ENVIRONMENT CONFIG
 // ─────────────────────────────────────────────
-const NODE_ENV    = process.env.NODE_ENV || 'development';
-const IS_PROD     = NODE_ENV === 'production';
-const PORT        = Number(process.env.PORT) || 5000;
-const SITE_URL    = (process.env.SITE_URL || 'https://edufills.com').replace(/\/$/, '');
-const SERVER_URL  = process.env.SERVER_URL || '';
+const NODE_ENV   = process.env.NODE_ENV || 'development';
+const IS_PROD    = NODE_ENV === 'production';
+const PORT       = Number(process.env.PORT) || 5000;
+const SITE_URL   = (process.env.SITE_URL || 'https://edufills.com').replace(/\/$/, '');
+const SERVER_URL = process.env.SERVER_URL || '';
 
-const MAX_SOCKET_MESSAGE_LENGTH  = Number(process.env.MAX_SOCKET_MESSAGE_LENGTH  || 2000);
+const MAX_SOCKET_MESSAGE_LENGTH   = Number(process.env.MAX_SOCKET_MESSAGE_LENGTH   || 2000);
 const MAX_SOCKET_HISTORY_MESSAGES = Number(process.env.MAX_SOCKET_HISTORY_MESSAGES || 200);
-const INITIAL_HISTORY_SIZE        = 30; // send only last 30 msgs on join; load more on demand
+const INITIAL_HISTORY_SIZE        = 30;
 
 // ─────────────────────────────────────────────
-// IN-PROCESS TTL CACHE  (zero dependencies)
+// IN-PROCESS TTL CACHE
 // ─────────────────────────────────────────────
 class TTLCache {
   constructor(ttlMs = 60_000) {
@@ -63,11 +63,9 @@ class TTLCache {
   }
 }
 
-// Cache instances
-const roomMetaCache = new TTLCache(10 * 60_000);  // 10 min — room meta almost never changes
-const sitemapCache  = new TTLCache(60 * 60_000);   // 1 hr  — sitemap rarely changes
+const roomMetaCache = new TTLCache(10 * 60_000);
+const sitemapCache  = new TTLCache(60 * 60_000);
 
-// Prune stale cache entries every 30 minutes to avoid unbounded memory growth
 setInterval(() => {
   roomMetaCache.prune();
   sitemapCache.prune();
@@ -119,16 +117,16 @@ const normalizeRoomId = (value) => sanitizeString(value, 160);
 
 const resolveRoomId = (data = {}) =>
   normalizeRoomId(
-    data.roomId          ||
-    data.chatRoomId      ||
-    data.requestId       ||
-    data.liveRequestId   ||
+    data.roomId            ||
+    data.chatRoomId        ||
+    data.requestId         ||
+    data.liveRequestId     ||
     data.firebaseRequestId ||
     data.id
   );
 
 const buildSocketMessage = (data = {}) => ({
-  senderId:   sanitizeString(data.senderId   || data.userId      || data.studentId || data.agentId || data.employeeId || '', 120),
+  senderId:   sanitizeString(data.senderId   || data.userId      || data.studentId   || data.agentId   || data.employeeId || '', 120),
   senderName: sanitizeString(data.senderName || data.name        || data.studentName || data.agentName || '', 80),
   senderType: normalizeSenderType(data.senderType || data.senderRole || data.role || data.type),
   text:       sanitizeString(data.text || data.message || data.content || '', MAX_SOCKET_MESSAGE_LENGTH),
@@ -136,32 +134,32 @@ const buildSocketMessage = (data = {}) => ({
 });
 
 // ─────────────────────────────────────────────
-// SEO — STRUCTURED DATA & SITEMAP HELPERS
+// SEO — SITEMAP HELPER
 // ─────────────────────────────────────────────
 const buildSitemapXml = (blogs) => {
   const today = new Date().toISOString().split('T')[0];
 
   const staticUrls = [
-    { loc: '/',                    priority: '1.0', changefreq: 'daily'   },
-    { loc: '/college-predictor',   priority: '0.9', changefreq: 'daily'   },
-    { loc: '/mock-test',           priority: '0.9', changefreq: 'daily'   },
-    { loc: '/campus-drive',        priority: '0.9', changefreq: 'weekly'  },
-    { loc: '/apply/neet',          priority: '0.9', changefreq: 'weekly'  },
-    { loc: '/apply/jee',           priority: '0.9', changefreq: 'weekly'  },
-    { loc: '/apply/cuet',          priority: '0.9', changefreq: 'weekly'  },
-    { loc: '/apply/govt-college',  priority: '0.9', changefreq: 'weekly'  },
-    { loc: '/tools',               priority: '0.9', changefreq: 'weekly'  },
-    { loc: '/tools/photo-date',    priority: '0.85', changefreq: 'weekly' },
-    { loc: '/tools/resizer',       priority: '0.85', changefreq: 'weekly' },
-    { loc: '/tools/pdf-maker',     priority: '0.85', changefreq: 'weekly' },
-    { loc: '/tools/pdf-compressor',priority: '0.85', changefreq: 'weekly' },
-    { loc: '/blogs',               priority: '0.9', changefreq: 'daily'   },
-    { loc: '/exams',               priority: '0.9', changefreq: 'daily'   },
-    { loc: '/about',               priority: '0.8', changefreq: 'monthly' },
-    { loc: '/contact',             priority: '0.8', changefreq: 'monthly' },
-    { loc: '/privacy-policy',      priority: '0.5', changefreq: 'yearly'  },
-    { loc: '/terms-and-conditions',priority: '0.5', changefreq: 'yearly'  },
-    { loc: '/refund-policy',       priority: '0.5', changefreq: 'yearly'  },
+    { loc: '/',                     priority: '1.0',  changefreq: 'daily'   },
+    { loc: '/college-predictor',    priority: '0.9',  changefreq: 'daily'   },
+    { loc: '/mock-test',            priority: '0.9',  changefreq: 'daily'   },
+    { loc: '/campus-drive',         priority: '0.9',  changefreq: 'weekly'  },
+    { loc: '/apply/neet',           priority: '0.9',  changefreq: 'weekly'  },
+    { loc: '/apply/jee',            priority: '0.9',  changefreq: 'weekly'  },
+    { loc: '/apply/cuet',           priority: '0.9',  changefreq: 'weekly'  },
+    { loc: '/apply/govt-college',   priority: '0.9',  changefreq: 'weekly'  },
+    { loc: '/tools',                priority: '0.9',  changefreq: 'weekly'  },
+    { loc: '/tools/photo-date',     priority: '0.85', changefreq: 'weekly'  },
+    { loc: '/tools/resizer',        priority: '0.85', changefreq: 'weekly'  },
+    { loc: '/tools/pdf-maker',      priority: '0.85', changefreq: 'weekly'  },
+    { loc: '/tools/pdf-compressor', priority: '0.85', changefreq: 'weekly'  },
+    { loc: '/blogs',                priority: '0.9',  changefreq: 'daily'   },
+    { loc: '/exams',                priority: '0.9',  changefreq: 'daily'   },
+    { loc: '/about',                priority: '0.8',  changefreq: 'monthly' },
+    { loc: '/contact',              priority: '0.8',  changefreq: 'monthly' },
+    { loc: '/privacy-policy',       priority: '0.5',  changefreq: 'yearly'  },
+    { loc: '/terms-and-conditions', priority: '0.5',  changefreq: 'yearly'  },
+    { loc: '/refund-policy',        priority: '0.5',  changefreq: 'yearly'  },
   ];
 
   const staticPart = staticUrls.map((link) => [
@@ -196,17 +194,32 @@ const buildSitemapXml = (blogs) => {
 };
 
 // ─────────────────────────────────────────────
-// FIREBASE
+// FIREBASE (SUPPORTS ALL 3 ENV FORMATS)
 // ─────────────────────────────────────────────
 const getFirebaseServiceAccount = () => {
   try {
     if (process.env.FIREBASE_SERVICE_ACCOUNT) {
       const parsed = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
-      if (parsed.private_key) parsed.private_key = parsed.private_key.replace(/\\n/g, '\n');
+      if (parsed.private_key) {
+        parsed.private_key = parsed.private_key.replace(/\\n/g, '\n');
+      }
       return parsed;
     }
+
     if (process.env.GOOGLE_APPLICATION_CREDENTIALS) {
       return require(path.resolve(process.env.GOOGLE_APPLICATION_CREDENTIALS));
+    }
+
+    if (
+      process.env.FIREBASE_PROJECT_ID &&
+      process.env.FIREBASE_CLIENT_EMAIL &&
+      process.env.FIREBASE_PRIVATE_KEY
+    ) {
+      return {
+        project_id:   process.env.FIREBASE_PROJECT_ID.trim(),
+        client_email: process.env.FIREBASE_CLIENT_EMAIL.trim(),
+        private_key:  process.env.FIREBASE_PRIVATE_KEY.replace(/\\n/g, '\n'),
+      };
     }
   } catch (err) {
     console.error('Firebase credential parse error:', err.message);
@@ -217,7 +230,7 @@ const getFirebaseServiceAccount = () => {
 const initFirebase = async () => {
   const serviceAccount = getFirebaseServiceAccount();
   if (!serviceAccount) {
-    console.warn('Firebase: no credentials found — skipping init.');
+    console.warn('⚠️ Firebase: no credentials found — skipping init.');
     return null;
   }
   try {
@@ -225,18 +238,17 @@ const initFirebase = async () => {
       admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
     }
     const db = admin.firestore();
-    // Warm-up connection without failing startup if Firestore is unreachable
     await db.collection('_health').limit(1).get().catch(() => {});
-    console.log('Firebase Admin connected');
+    console.log('✅ Firebase Admin connected');
     return db;
   } catch (err) {
-    console.error('Firebase init error:', err.message);
-    return null; // Never crash the server over Firebase
+    console.error('❌ Firebase init error:', err.message);
+    return null;
   }
 };
 
 // ─────────────────────────────────────────────
-// MONGODB  (UPDATED LOGIC FOR AUTO-RECONNECT & STABILITY)
+// MONGODB
 // ─────────────────────────────────────────────
 mongoose.set('strictQuery', false);
 
@@ -257,7 +269,7 @@ const connectMongoDB = async () => {
     heartbeatFrequencyMS:     10000,
     retryWrites:              true,
     retryReads:               true,
-    family:                   4
+    family:                   4,
   };
 
   try {
@@ -266,7 +278,7 @@ const connectMongoDB = async () => {
   } catch (error) {
     console.error('❌ MongoDB initial connection error:', error.message);
     setTimeout(() => {
-      connectMongoDB().catch(e => console.error('MongoDB retry failed:', e.message));
+      connectMongoDB().catch((e) => console.error('MongoDB retry failed:', e.message));
     }, 5000);
   }
 };
@@ -292,38 +304,7 @@ const server = http.createServer(app);
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
 
-// ── Helmet (security headers + SEO-safe CSP) ──────────────────────────────────
-app.use(
-  helmet({
-    crossOriginResourcePolicy: { policy: 'cross-origin' },
-    contentSecurityPolicy: IS_PROD
-      ? {
-          directives: {
-            defaultSrc:  ["'self'"],
-            scriptSrc:   ["'self'"],
-            styleSrc:    ["'self'", "'unsafe-inline'"],
-            imgSrc:      ["'self'", 'data:', 'https:'],
-            connectSrc:  ["'self'", 'https://*.firebaseio.com', 'wss:'],
-            fontSrc:     ["'self'", 'https://fonts.gstatic.com'],
-            objectSrc:   ["'none'"],
-            upgradeInsecureRequests: [],
-          },
-        }
-      : false,
-    referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
-  })
-);
-
-// ── SEO: Canonical redirect — strip trailing slashes ─────────────────────────
-app.use((req, res, next) => {
-  if (req.path.length > 1 && req.path.endsWith('/') && req.path !== '/') {
-    const query = req.url.slice(req.path.length);
-    return res.redirect(301, req.path.slice(0, -1) + query);
-  }
-  next();
-});
-
-// ── CORS ──────────────────────────────────────────────────────────────────────
+// ── CORS (Mounted FIRST so OPTIONS preflight never fails or redirects) ────────
 const defaultAllowedOrigins = [
   'https://edufills.com',
   'https://www.edufills.com',
@@ -361,11 +342,13 @@ const corsOptions = {
   origin(origin, cb) {
     if (isAllowedOrigin(origin)) return cb(null, true);
     if (!IS_PROD) console.warn('CORS blocked origin:', origin);
-    cb(new Error('Blocked by EduFill CORS policy'));
+    const err = new Error('Blocked by EduFill CORS policy');
+    err.status = 403;
+    return cb(err);
   },
-  credentials:         true,
-  methods:             ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  allowedHeaders:      [
+  credentials:          true,
+  methods:              ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders:       [
     'Content-Type', 'Authorization',
     'x-user-id', 'x-user-email', 'x-user-phone',
     'x-agent-id', 'x-agent-name', 'x-requested-with',
@@ -375,11 +358,47 @@ const corsOptions = {
 
 app.use(cors(corsOptions));
 
+// ── Helmet ────────────────────────────────────────────────────────────────────
+app.use(
+  helmet({
+    crossOriginResourcePolicy: { policy: 'cross-origin' },
+    contentSecurityPolicy: IS_PROD
+      ? {
+          directives: {
+            defaultSrc:  ["'self'"],
+            scriptSrc:   ["'self'"],
+            styleSrc:    ["'self'", "'unsafe-inline'"],
+            imgSrc:      ["'self'", 'data:', 'https:'],
+            connectSrc:  ["'self'", 'https://*.firebaseio.com', 'wss:'],
+            fontSrc:     ["'self'", 'https://fonts.gstatic.com'],
+            objectSrc:   ["'none'"],
+            upgradeInsecureRequests: [],
+          },
+        }
+      : false,
+    referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
+  })
+);
+
+// ── SEO: Canonical redirect — skip OPTIONS & /api/ routes ─────────────────────
+app.use((req, res, next) => {
+  if (
+    req.method === 'GET' &&
+    !req.path.startsWith('/api/') &&
+    req.path.length > 1 &&
+    req.path.endsWith('/')
+  ) {
+    const query = req.url.slice(req.path.length);
+    return res.redirect(301, req.path.slice(0, -1) + query);
+  }
+  next();
+});
+
 // ── Body parsers ──────────────────────────────────────────────────────────────
 app.use(express.json({ limit: process.env.JSON_BODY_LIMIT || '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: process.env.URLENCODED_BODY_LIMIT || '2mb' }));
 
-// ── Compression — only compress responses > 1 KB ─────────────────────────────
+// ── Compression ───────────────────────────────────────────────────────────────
 app.use(compression({
   threshold: 1024,
   filter: (req, res) => {
@@ -390,48 +409,64 @@ app.use(compression({
 
 // ── Rate limiter ──────────────────────────────────────────────────────────────
 const limiter = rateLimit({
-  windowMs:       15 * 60_000,
-  max:            Number(process.env.API_RATE_LIMIT_MAX || 500),
+  windowMs:        15 * 60_000,
+  max:             Number(process.env.API_RATE_LIMIT_MAX || 500),
   standardHeaders: true,
-  legacyHeaders:  false,
-  skip:           (req) => req.method === 'OPTIONS',
+  legacyHeaders:   false,
+  skip:            (req) => req.method === 'OPTIONS',
   message: { error: 'Too many requests. Please try again after 15 minutes.' },
 });
 app.use('/api/', limiter);
 
 // ─────────────────────────────────────────────
-// SOCKET.IO  (initialised before routes so routes can use io via app.locals)
+// SOCKET.IO
 // ─────────────────────────────────────────────
 const io = new Server(server, {
-  cors:               corsOptions,
-  maxHttpBufferSize:  Number(process.env.SOCKET_MAX_HTTP_BUFFER_SIZE || 1e6),
-  pingTimeout:        30_000,
-  pingInterval:       25_000,
+  cors:              corsOptions,
+  maxHttpBufferSize: Number(process.env.SOCKET_MAX_HTTP_BUFFER_SIZE || 1e6),
+  pingTimeout:       30_000,
+  pingInterval:      25_000,
 });
 
 setLiveIO(io);
 app.set('io', io);
 app.locals.io = io;
 
+// Auth middleware registered BEFORE connection handler
+io.use(async (socket, next) => {
+  const token = String(socket.handshake.auth?.token || '').trim();
+  if (!token || !admin.apps?.length) {
+    return next(new Error('Unauthorized socket connection.'));
+  }
+
+  try {
+    socket.data.auth = await admin.auth().verifyIdToken(token, true);
+    socket.data.liveRooms = new Map();
+    return next();
+  } catch (_) {
+    return next(new Error('Unauthorized socket connection.'));
+  }
+});
+
 // ─────────────────────────────────────────────
 // SOCKET HELPERS
 // ─────────────────────────────────────────────
 const emitMessageToRoom = (roomId, message) => {
   const payload = { ...message, roomId };
-  io.to(roomId).emit('receive_message',   payload);
-  io.to(roomId).emit('receiveMessage',    payload);
-  io.to(roomId).emit('chat:new_message',  payload);
-  io.to(roomId).emit('live:message',      payload);
+  io.to(roomId).emit('receive_message',  payload);
+  io.to(roomId).emit('receiveMessage',   payload);
+  io.to(roomId).emit('chat:new_message', payload);
+  io.to(roomId).emit('live:message',     payload);
 };
 
 const emitHistoryToSocket = (socket, messages = [], roomId = '') => {
   const recent  = messages.slice(-INITIAL_HISTORY_SIZE);
   const hasMore = messages.length > INITIAL_HISTORY_SIZE;
 
-  socket.emit('chat_history',       recent);
-  socket.emit('chatHistory',        recent);
-  socket.emit('messages',           recent);
-  socket.emit('live:chat_history',  { roomId, messages: recent, hasMore });
+  socket.emit('chat_history',      recent);
+  socket.emit('chatHistory',       recent);
+  socket.emit('messages',          recent);
+  socket.emit('live:chat_history', { roomId, messages: recent, hasMore });
 };
 
 const getRequestMetaForRoom = async (roomId) => {
@@ -439,7 +474,7 @@ const getRequestMetaForRoom = async (roomId) => {
   if (cached) return cached;
 
   try {
-    const canonical = roomId.replace(/^(live:|request:|room:|room_)/, '');
+    const canonical  = roomId.replace(/^(live:|request:|room:|room_)/, '');
     const isObjectId = /^[0-9a-fA-F]{24}$/.test(canonical);
 
     const query = { $or: [{ firebaseRequestId: canonical }] };
@@ -449,12 +484,12 @@ const getRequestMetaForRoom = async (roomId) => {
     if (!request) return roomMetaCache.set(roomId, {});
 
     const data = {
-      requestId:        String(request._id || ''),
+      requestId:         String(request._id || ''),
       firebaseRequestId: request.firebaseRequestId || '',
-      studentId:        request.firebaseUserId || request.userId || '',
-      agentId:          String(request.acceptedAgentId || request.offerAgentId || ''),
-      studentName:      request.name || request.studentName || 'Student',
-      agentName:        request.acceptedAgentName || request.offerAgentName || 'Expert Agent',
+      studentId:         request.firebaseUserId || request.userId || '',
+      agentId:           String(request.acceptedAgentId || request.offerAgentId || ''),
+      studentName:       request.name || request.studentName || 'Student',
+      agentName:         request.acceptedAgentName || request.offerAgentName || 'Expert Agent',
     };
     return roomMetaCache.set(roomId, data);
   } catch (err) {
@@ -479,9 +514,9 @@ const saveSocketMessage = async (roomId, rawMessage, roomMeta = {}) => {
     $setOnInsert: {
       roomId:            cleanRoomId,
       requestId:         meta.requestId         || rawMessage.requestId         || '',
-      firebaseRequestId: meta.firebaseRequestId  || rawMessage.firebaseRequestId || '',
-      studentId:         meta.studentId          || rawMessage.studentId         || '',
-      agentId:           meta.agentId            || rawMessage.agentId           || rawMessage.employeeId || '',
+      firebaseRequestId: meta.firebaseRequestId || rawMessage.firebaseRequestId || '',
+      studentId:         meta.studentId         || rawMessage.studentId         || '',
+      agentId:           meta.agentId           || rawMessage.agentId           || rawMessage.employeeId || '',
       studentName:       sanitizeString(meta.studentName || rawMessage.studentName || 'Student', 80),
       agentName:         sanitizeString(meta.agentName   || rawMessage.agentName   || 'Expert Agent', 80),
       messages:          [],
@@ -515,24 +550,25 @@ const findLiveRequestForSocketRoom = async (roomId) => {
 };
 
 const findSocketAgent = async (identity = {}) => {
-  const uid = String(identity.uid || '');
+  const uid   = String(identity.uid || '');
   const email = String(identity.email || '').toLowerCase();
   if (!uid && !email) return null;
   return LiveAgent.findOne({
     $or: [
-      ...(uid ? [{ firebaseUid: uid }] : []),
-      ...(email ? [{ email }] : []),
+      ...(uid   ? [{ firebaseUid: uid }] : []),
+      ...(email ? [{ email }]            : []),
     ],
   }).lean();
 };
 
 const authorizeSocketRoom = async (socket, roomId) => {
   const cleanRoomId = normalizeRoomId(roomId);
-  const request = await findLiveRequestForSocketRoom(cleanRoomId);
+  const request     = await findLiveRequestForSocketRoom(cleanRoomId);
   if (!request) return { ok: false, message: 'Live request not found.' };
 
   const identity = socket.data.auth || {};
-  const uid = String(identity.uid || '');
+  const uid      = String(identity.uid || '');
+
   if (isAdmin(identity)) {
     return {
       ok: true,
@@ -555,7 +591,7 @@ const authorizeSocketRoom = async (socket, roomId) => {
     };
   }
 
-  const agent = await findSocketAgent(identity);
+  const agent            = await findSocketAgent(identity);
   const assignedAgentIds = [request.acceptedAgentId, request.offerAgentId].filter(Boolean).map(String);
   if (agent && assignedAgentIds.includes(String(agent._id))) {
     return {
@@ -584,10 +620,8 @@ const emitSocketError = (socket, ack, message) => {
 io.on('connection', (socket) => {
   if (!IS_PROD) console.log('Socket connected:', socket.id);
 
-  // ── join_room ──────────────────────────────
   const joinRoomHandler = async (data = {}, ack) => {
     const roomId = resolveRoomId(data);
-
     if (!roomId) {
       return emitSocketError(socket, ack, 'roomId/requestId is required.');
     }
@@ -606,11 +640,11 @@ io.on('connection', (socket) => {
           $setOnInsert: {
             roomId:            access.roomId,
             requestId:         requestMeta.requestId         || String(access.request._id),
-            firebaseRequestId: requestMeta.firebaseRequestId  || access.request.firebaseRequestId || '',
-            studentId:         requestMeta.studentId          || access.request.firebaseUserId || access.request.userId || '',
-            agentId:           requestMeta.agentId            || String(access.request.acceptedAgentId || access.request.offerAgentId || ''),
-            studentName:       requestMeta.studentName        || access.request.name || 'Student',
-            agentName:         requestMeta.agentName          || access.request.acceptedAgentName || access.request.offerAgentName || 'Expert Agent',
+            firebaseRequestId: requestMeta.firebaseRequestId || access.request.firebaseRequestId || '',
+            studentId:         requestMeta.studentId         || access.request.firebaseUserId || access.request.userId || '',
+            agentId:           requestMeta.agentId           || String(access.request.acceptedAgentId || access.request.offerAgentId || ''),
+            studentName:       requestMeta.studentName       || access.request.name || 'Student',
+            agentName:         requestMeta.agentName         || access.request.acceptedAgentName || access.request.offerAgentName || 'Expert Agent',
             messages:          [],
           },
         },
@@ -628,7 +662,6 @@ io.on('connection', (socket) => {
     }
   };
 
-  // ── send_message ───────────────────────────
   const sendMessageHandler = async (data = {}, ack) => {
     const roomId = resolveRoomId(data);
     try {
@@ -636,13 +669,13 @@ io.on('connection', (socket) => {
       if (!access.ok) return emitSocketError(socket, ack, access.message);
 
       const messageObj = await saveSocketMessage(access.roomId, {
-        roomId: access.roomId,
-        requestId: String(access.request._id),
+        roomId:            access.roomId,
+        requestId:         String(access.request._id),
         firebaseRequestId: access.request.firebaseRequestId || '',
-        senderId: access.senderId,
-        senderName: access.senderName,
-        senderType: access.role,
-        text: data.text || data.message || data.content || '',
+        senderId:          access.senderId,
+        senderName:        access.senderName,
+        senderType:        access.role,
+        text:              data.text || data.message || data.content || '',
       });
       emitMessageToRoom(access.roomId, messageObj);
       const res = { success: true, roomId: access.roomId, message: messageObj };
@@ -653,7 +686,6 @@ io.on('connection', (socket) => {
     }
   };
 
-  // ── load_history (pagination) ──────────────
   socket.on('load_history', async ({ roomId, skip = 0 } = {}, ack) => {
     const cleanId = normalizeRoomId(roomId);
     if (!cleanId) return emitSocketError(socket, ack, 'roomId/requestId is required.');
@@ -662,10 +694,10 @@ io.on('connection', (socket) => {
       if (!access.ok) return emitSocketError(socket, ack, access.message);
 
       const safeSkip = Math.min(Math.max(Number(skip) || 0, 0), MAX_SOCKET_HISTORY_MESSAGES);
-      const chat    = await LiveChat.findOne({ roomId: cleanId }).select('messages').lean();
-      const all     = chat?.messages || [];
-      const page    = all.slice(Math.max(0, all.length - INITIAL_HISTORY_SIZE - safeSkip), all.length - safeSkip);
-      const payload = { roomId: cleanId, messages: page, hasMore: (all.length - INITIAL_HISTORY_SIZE - safeSkip) > 0 };
+      const chat     = await LiveChat.findOne({ roomId: cleanId }).select('messages').lean();
+      const all      = chat?.messages || [];
+      const page     = all.slice(Math.max(0, all.length - INITIAL_HISTORY_SIZE - safeSkip), all.length - safeSkip);
+      const payload  = { roomId: cleanId, messages: page, hasMore: (all.length - INITIAL_HISTORY_SIZE - safeSkip) > 0 };
       socket.emit('history_page', payload);
       if (typeof ack === 'function') ack(payload);
     } catch (err) {
@@ -676,7 +708,6 @@ io.on('connection', (socket) => {
   ['join_room', 'joinRoom', 'chat:join', 'live:join_room'].forEach((e) => socket.on(e, joinRoomHandler));
   ['send_message', 'sendMessage', 'chat:send', 'live:send_message'].forEach((e) => socket.on(e, sendMessageHandler));
 
-  // ── close_and_delete_chat ──────────────────
   socket.on('close_and_delete_chat', async (payload = {}, ack) => {
     const roomId = resolveRoomId(payload);
     if (!roomId) {
@@ -714,7 +745,6 @@ io.on('connection', (socket) => {
     }
   });
 
-  // ── presence registration ──────────────────
   socket.on('live_register_student', ({ userId } = {}) => {
     const id = sanitizeString(userId, 120);
     if (id) socket.join(`live_student:${id}`);
@@ -737,13 +767,18 @@ io.on('connection', (socket) => {
 });
 
 // ─────────────────────────────────────────────
-// LAZY ROUTE LOADER
+// LAZY ROUTE LOADER (WITH CLEAR ERROR LOGGING)
 // ─────────────────────────────────────────────
 const lazyRoute = (routePath) => {
   let router = null;
   return (req, res, next) => {
-    if (!router) router = require(routePath);
-    router(req, res, next);
+    try {
+      if (!router) router = require(routePath);
+      return router(req, res, next);
+    } catch (err) {
+      console.error(`❌ Failed to load route "${routePath}":`, err.message);
+      return next(err);
+    }
   };
 };
 
@@ -762,14 +797,19 @@ app.get('/health', (req, res) => {
     service:  'edufill-backend',
     env:      NODE_ENV,
     mongo:    mongoose.connection.readyState,
-    firebase: Boolean(app.locals.firestore),
+    firebase: Boolean(app.locals.firestore || admin.apps.length),
     time:     new Date().toISOString(),
   });
 });
 
 app.get('/api/health', (req, res) => {
   res.setHeader('Cache-Control', 'no-cache');
-  res.status(200).json({ status: 'ok', service: 'edufill-api', time: new Date().toISOString() });
+  res.status(200).json({
+    status:   'ok',
+    service:  'edufill-api',
+    firebase: Boolean(app.locals.firestore || admin.apps.length),
+    time:     new Date().toISOString(),
+  });
 });
 
 // ── API routes (lazy-loaded) ──────────────────
@@ -779,7 +819,7 @@ app.use('/api/exams',         lazyRoute('./routes/examRoutes'));
 app.use('/api/live',          lazyRoute('./routes/liveConnectRoutes'));
 app.use('/api/notifications', lazyRoute('./routes/notificationRoutes'));
 
-// ── Sitemap — with 1-hour in-memory cache ────────────────────────────────────
+// ── Sitemap ───────────────────────────────────────────────────────────────────
 app.get('/sitemap.xml', async (req, res) => {
   res.setHeader('Content-Type',  'application/xml; charset=utf-8');
   res.setHeader('Cache-Control', 'public, max-age=3600');
@@ -839,7 +879,7 @@ app.use((err, req, res, _next) => {
 });
 
 // ─────────────────────────────────────────────
-// ANTI-SLEEP SELF-PING  (Render Free Plan keep-alive)
+// ANTI-SLEEP SELF-PING (Render Free Plan keep-alive)
 // ─────────────────────────────────────────────
 const PING_INTERVAL_MS = 5 * 60_000;
 
@@ -880,7 +920,7 @@ const startServer = async () => {
     app.locals.firestore = db;
 
     server.listen(PORT, () => {
-      console.log(`Server running on port ${PORT} in ${NODE_ENV} mode`);
+      console.log(`🚀 Server running on port ${PORT} in ${NODE_ENV} mode`);
 
       setImmediate(() => {
         try { startLiveOfferTimeoutJob(); }
@@ -927,17 +967,4 @@ process.on('unhandledRejection', (reason) => {
 process.on('uncaughtException', (err) => {
   console.error('Uncaught exception:', err);
   process.exit(1);
-});
-
-io.use(async (socket, next) => {
-  const token = String(socket.handshake.auth?.token || '').trim();
-  if (!token || !admin.apps?.length) return next(new Error('Unauthorized socket connection.'));
-
-  try {
-    socket.data.auth = await admin.auth().verifyIdToken(token, true);
-    socket.data.liveRooms = new Map();
-    return next();
-  } catch (_) {
-    return next(new Error('Unauthorized socket connection.'));
-  }
 });
