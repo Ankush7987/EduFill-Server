@@ -1,7 +1,19 @@
 // routes/notificationRoutes.js
+'use strict';
+
 const express = require('express');
+const https = require('https');
+const path = require('path');
+const admin = require('firebase-admin');
+
 const router = express.Router();
-const { admin, adminAuth, adminDb } = require('../config/firebaseAdmin');
+
+let isAdminHelper = null;
+try {
+  ({ isAdmin: isAdminHelper } = require('../middleware/firebaseAuth'));
+} catch (_) {
+  isAdminHelper = null;
+}
 
 const EXPO_PUSH_URL = 'https://exp.host/--/api/v2/push/send';
 const NOTIFICATION_CHANNEL_ID = 'edufill_alerts_v1';
@@ -24,27 +36,124 @@ const chunkArray = (arr, size = 100) => {
   return chunks;
 };
 
+// Safe Firebase Admin init fallback (reuses server.js instance if already connected)
+function ensureFirebaseAdmin() {
+  if (admin.apps.length > 0) return true;
+
+  try {
+    if (process.env.FIREBASE_SERVICE_ACCOUNT) {
+      const parsed = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
+      if (parsed.private_key) {
+        parsed.private_key = parsed.private_key.replace(/\\n/g, '\n');
+      }
+      admin.initializeApp({ credential: admin.credential.cert(parsed) });
+      return true;
+    }
+
+    if (process.env.GOOGLE_APPLICATION_CREDENTIALS) {
+      const cred = require(path.resolve(process.env.GOOGLE_APPLICATION_CREDENTIALS));
+      admin.initializeApp({ credential: admin.credential.cert(cred) });
+      return true;
+    }
+
+    if (
+      process.env.FIREBASE_PROJECT_ID &&
+      process.env.FIREBASE_CLIENT_EMAIL &&
+      process.env.FIREBASE_PRIVATE_KEY
+    ) {
+      admin.initializeApp({
+        credential: admin.credential.cert({
+          projectId: process.env.FIREBASE_PROJECT_ID,
+          clientEmail: process.env.FIREBASE_CLIENT_EMAIL,
+          privateKey: process.env.FIREBASE_PRIVATE_KEY.replace(/\\n/g, '\n'),
+        }),
+      });
+      return true;
+    }
+  } catch (err) {
+    console.error('Firebase fallback init failed:', err.message);
+  }
+
+  return false;
+}
+
+// Works on both Node 18+ (fetch) and older Node versions (native https)
+async function postToExpoPush(messages) {
+  if (typeof globalThis.fetch === 'function') {
+    const response = await globalThis.fetch(EXPO_PUSH_URL, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Accept-Encoding': 'gzip, deflate',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(messages),
+    });
+    return response.json();
+  }
+
+  return new Promise((resolve, reject) => {
+    const payload = JSON.stringify(messages);
+    const req = https.request(
+      EXPO_PUSH_URL,
+      {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(payload),
+        },
+      },
+      (res) => {
+        let raw = '';
+        res.on('data', (chunk) => {
+          raw += chunk;
+        });
+        res.on('end', () => {
+          try {
+            resolve(JSON.parse(raw || '{}'));
+          } catch (err) {
+            reject(new Error(`Invalid Expo Push response: ${raw.slice(0, 200)}`));
+          }
+        });
+      }
+    );
+    req.on('error', reject);
+    req.write(payload);
+    req.end();
+  });
+}
+
 // Middleware: Verify Firebase Admin Login
 async function verifyFirebaseAdmin(req, res, next) {
   try {
+    if (!ensureFirebaseAdmin()) {
+      return res.status(503).json({
+        message: 'Firebase Admin backend par initialized nahi hai. Server .env check karein.',
+      });
+    }
+
     const authHeader = req.headers.authorization || '';
     if (!authHeader.startsWith('Bearer ')) {
       return res.status(401).json({ message: 'Missing Authorization token.' });
     }
 
     const idToken = authHeader.split('Bearer ')[1].trim();
-    const decoded = await adminAuth.verifyIdToken(idToken);
+    const decoded = await admin.auth().verifyIdToken(idToken);
     const email = (decoded.email || '').toLowerCase();
 
-    if (ADMIN_EMAILS.includes(email)) {
+    if (
+      ADMIN_EMAILS.includes(email) ||
+      (typeof isAdminHelper === 'function' && isAdminHelper(decoded))
+    ) {
       req.adminUser = decoded;
       return next();
     }
 
-    // Check Firestore role in both 'Users' (web) and 'users' (app)
+    const db = req.app.locals.firestore || admin.firestore();
     const [webUserDoc, appUserDoc] = await Promise.all([
-      adminDb.collection('Users').doc(decoded.uid).get(),
-      adminDb.collection('users').doc(decoded.uid).get(),
+      db.collection('Users').doc(decoded.uid).get(),
+      db.collection('users').doc(decoded.uid).get(),
     ]);
 
     const isRoleAdmin =
@@ -66,6 +175,8 @@ async function verifyFirebaseAdmin(req, res, next) {
 // POST /api/notifications/send
 router.post('/send', verifyFirebaseAdmin, async (req, res) => {
   try {
+    const db = req.app.locals.firestore || admin.firestore();
+
     const {
       notificationId,
       title,
@@ -73,29 +184,25 @@ router.post('/send', verifyFirebaseAdmin, async (req, res) => {
       targetUid = 'all',
       actionType = 'none',
       actionTarget = '',
-    } = req.body;
+    } = req.body || {};
 
     if (!title?.trim() || !body?.trim()) {
       return res.status(400).json({ message: 'Title and message body are required.' });
     }
 
-    // 1. Firestore 'push_tokens' se target devices nikalna
+    // 1. Firestore 'push_tokens' se active devices fetch karein
     const tokenEntries = [];
 
     if (targetUid === 'all') {
-      const snap = await adminDb
-        .collection('push_tokens')
-        .where('active', '==', true)
-        .get();
-
+      const snap = await db.collection('push_tokens').get();
       snap.forEach((docSnap) => {
         const data = docSnap.data();
-        if (isValidExpoToken(data?.token)) {
+        if (data?.active !== false && isValidExpoToken(data?.token)) {
           tokenEntries.push({ uid: docSnap.id, token: data.token });
         }
       });
     } else {
-      const docSnap = await adminDb.collection('push_tokens').doc(targetUid).get();
+      const docSnap = await db.collection('push_tokens').doc(targetUid).get();
       if (docSnap.exists) {
         const data = docSnap.data();
         if (data?.active !== false && isValidExpoToken(data?.token)) {
@@ -104,18 +211,19 @@ router.post('/send', verifyFirebaseAdmin, async (req, res) => {
       }
     }
 
-    // Duplicate tokens remove karein
+    // Duplicate tokens hatayein
     const uniqueMap = new Map();
     tokenEntries.forEach((entry) => uniqueMap.set(entry.token, entry));
     const targets = Array.from(uniqueMap.values());
 
     if (targets.length === 0) {
       return res.status(200).json({
-        success: true,
+        success: false,
         sentCount: 0,
         failedCount: 0,
         totalDevices: 0,
-        message: 'In-app notification saved, par abhi koi registered mobile device nahi mila.',
+        expoErrors: ['Koi valid Expo Push Token nahi mila.'],
+        message: 'In-app notification saved, par koi registered mobile device nahi mila.',
       });
     }
 
@@ -146,26 +254,34 @@ router.post('/send', verifyFirebaseAdmin, async (req, res) => {
     let sentCount = 0;
     let failedCount = 0;
     const deadUids = [];
+    const expoErrors = [];
 
     for (let i = 0; i < messageChunks.length; i++) {
-      const response = await fetch(EXPO_PUSH_URL, {
-        method: 'POST',
-        headers: {
-          Accept: 'application/json',
-          'Accept-Encoding': 'gzip, deflate',
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(messageChunks[i]),
-      });
+      const result = await postToExpoPush(messageChunks[i]);
 
-      const result = await response.json();
-      const tickets = Array.isArray(result?.data) ? result.data : [];
+      if (Array.isArray(result?.errors) && result.errors.length > 0) {
+        result.errors.forEach((e) => {
+          expoErrors.push(e.message || e.code || 'Expo API error');
+        });
+      }
+
+      const tickets = Array.isArray(result?.data)
+        ? result.data
+        : result?.data
+          ? [result.data]
+          : [];
 
       tickets.forEach((ticket, idx) => {
         if (ticket.status === 'ok') {
           sentCount++;
         } else {
           failedCount++;
+          const errReason =
+            ticket?.details?.error || ticket?.message || 'Unknown Expo push error';
+          expoErrors.push(
+            `${errReason}${ticket?.message && ticket?.details?.error ? ` (${ticket.message})` : ''}`
+          );
+
           if (ticket?.details?.error === 'DeviceNotRegistered') {
             const deadTarget = targetChunks[i][idx];
             if (deadTarget?.uid) deadUids.push(deadTarget.uid);
@@ -174,11 +290,15 @@ router.post('/send', verifyFirebaseAdmin, async (req, res) => {
       });
     }
 
+    if (expoErrors.length > 0) {
+      console.error('Expo Push Delivery Errors:', expoErrors);
+    }
+
     // 4. Uninstall ho chuke devices ke tokens inactive mark karein
     if (deadUids.length > 0) {
-      const batch = adminDb.batch();
+      const batch = db.batch();
       deadUids.forEach((uid) => {
-        batch.update(adminDb.collection('push_tokens').doc(uid), {
+        batch.update(db.collection('push_tokens').doc(uid), {
           active: false,
           updatedAt: admin.firestore.FieldValue.serverTimestamp(),
         });
@@ -188,18 +308,23 @@ router.post('/send', verifyFirebaseAdmin, async (req, res) => {
 
     // 5. Notification document me delivery stats save karein
     if (notificationId) {
-      await adminDb.collection('notifications').doc(notificationId).update({
-        pushSentCount: sentCount,
-        pushFailedCount: failedCount,
-        totalTargetDevices: targets.length,
-      });
+      try {
+        await db.collection('notifications').doc(notificationId).update({
+          pushSentCount: sentCount,
+          pushFailedCount: failedCount,
+          totalTargetDevices: targets.length,
+        });
+      } catch (updateErr) {
+        console.warn('Could not update notification stats:', updateErr.message);
+      }
     }
 
     return res.status(200).json({
-      success: true,
+      success: sentCount > 0,
       sentCount,
       failedCount,
       totalDevices: targets.length,
+      expoErrors,
     });
   } catch (error) {
     console.error('Push notification send error:', error);
