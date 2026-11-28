@@ -1,4 +1,4 @@
-const admin = require('firebase-admin');
+const { allowInsecureDevelopment } = require('./firebaseAuth');
 
 function decodeJwtPayloadUnsafe(token = '') {
   try {
@@ -32,48 +32,8 @@ function fallbackStudent(req, token = '') {
   };
 }
 
-async function firebaseStudentAuth(req, res, next) {
-  try {
-    const header = req.headers.authorization || '';
-    const token = header.startsWith('Bearer ') ? header.slice(7) : null;
-    const requireAuth = process.env.REQUIRE_FIREBASE_AUTH === 'true';
-
-    // Local/dev mode: if Firebase Admin is not configured, still keep the real
-    // Firebase UID by reading x-user-id or decoding the token payload. This fixes
-    // GET/cancel mismatches where POST used real userId but later requests became "dev-student".
-    if (!requireAuth && (!admin.apps?.length)) {
-      req.student = fallbackStudent(req, token || '');
-      return next();
-    }
-
-    if (!token) {
-      if (!requireAuth) {
-        req.student = fallbackStudent(req, '');
-        return next();
-      }
-      return res.status(401).json({ success: false, message: 'Firebase ID token required.' });
-    }
-
-    if (!admin.apps?.length) {
-      if (!requireAuth) {
-        req.student = fallbackStudent(req, token);
-        return next();
-      }
-      return res.status(500).json({ success: false, message: 'Firebase Admin not initialized. Set REQUIRE_FIREBASE_AUTH=false for local testing or configure service account.' });
-    }
-
-    const decoded = await admin.auth().verifyIdToken(token);
-    req.student = decoded;
-    next();
-  } catch (error) {
-    if (process.env.REQUIRE_FIREBASE_AUTH !== 'true') {
-      const header = req.headers.authorization || '';
-      const token = header.startsWith('Bearer ') ? header.slice(7) : '';
-      req.student = fallbackStudent(req, token);
-      return next();
-    }
-    res.status(401).json({ success: false, message: 'Invalid Firebase token.' });
-  }
+function firebaseStudentAuth(req, res, next) {
+  return allowInsecureDevelopment(req, res, next);
 }
 
 module.exports = firebaseStudentAuth;

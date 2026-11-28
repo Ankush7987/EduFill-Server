@@ -1,178 +1,175 @@
+'use strict';
+
 const College = require('../models/College');
 
-// 🚀 ULTRA-FAST CACHE (Acts like Redis but in Node RAM) 🚀
-const predictionCache = new Map();
-const dropdownCache = new Map();
+const CATEGORIES = new Set(['General', 'OBC', 'EWS', 'SC', 'ST']);
+const EXAMS = new Set(['NEET', '12th']);
+const ALL_INDIA = 'All India (Any State)';
+const ALL_DISTRICTS = 'All Districts';
 
-// Clears cache every 10 minutes to keep data fresh but server load low
-setInterval(() => {
-    predictionCache.clear();
-    dropdownCache.clear();
-    console.log("🧹 Prediction & Dropdown Cache auto-cleared.");
-}, 10 * 60 * 1000); 
+class BoundedTtlCache {
+  constructor({ ttlMs, maxEntries }) {
+    this.ttlMs = ttlMs;
+    this.maxEntries = maxEntries;
+    this.store = new Map();
+  }
+
+  get(key) {
+    const entry = this.store.get(key);
+    if (!entry || entry.expiresAt <= Date.now()) {
+      this.store.delete(key);
+      return null;
+    }
+
+    this.store.delete(key);
+    this.store.set(key, entry);
+    return entry.value;
+  }
+
+  set(key, value) {
+    if (this.store.size >= this.maxEntries) this.store.delete(this.store.keys().next().value);
+    this.store.set(key, { value, expiresAt: Date.now() + this.ttlMs });
+  }
+
+  clear() {
+    this.store.clear();
+  }
+}
+
+const predictionCache = new BoundedTtlCache({ ttlMs: 10 * 60_000, maxEntries: 5_000 });
+const dropdownCache = new BoundedTtlCache({ ttlMs: 10 * 60_000, maxEntries: 2_000 });
+
+const sanitizeText = (value, maxLength = 100) => String(value ?? '')
+  .replace(/[\u0000-\u001F\u007F]/g, ' ')
+  .replace(/\s+/g, ' ')
+  .trim()
+  .slice(0, maxLength);
+
+const escapeRegex = (value) => String(value).replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&');
+const exactRegex = (value) => new RegExp('^' + escapeRegex(value) + '$', 'i');
+
+function parsePredictionRequest(body = {}) {
+  const exam = sanitizeText(body.exam || 'NEET', 20);
+  const category = sanitizeText(body.category || 'General', 20);
+  const rank = Number(body.rank);
+  const course = sanitizeText(body.course || 'All', 120);
+  const dream = sanitizeText(body.dream || 'All Colleges', 200);
+  const state = sanitizeText(body.state || ALL_INDIA, 120);
+  const district = sanitizeText(body.district || ALL_DISTRICTS, 120);
+
+  if (!EXAMS.has(exam)) throw Object.assign(new Error('Unsupported exam.'), { status: 400 });
+  if (!CATEGORIES.has(category)) throw Object.assign(new Error('Unsupported category.'), { status: 400 });
+  if (!Number.isFinite(rank) || rank <= 0 || rank > 10_000_000) {
+    throw Object.assign(new Error('A valid rank or percentage is required.'), { status: 400 });
+  }
+  if (exam === '12th' && rank > 100) throw Object.assign(new Error('Percentage cannot exceed 100.'), { status: 400 });
+
+  return { exam, category, rank, course, dream, state, district };
+}
+
+function buildQuery({ exam, category, rank, course, dream, state, district }, { includeDream = true, includeDistrict = true } = {}) {
+  const cutoffField = 'cutoffs.' + category;
+  const query = {
+    exam,
+    [cutoffField]: exam === '12th' ? { $lte: rank, $gt: 0 } : { $gte: rank, $gt: 0 },
+  };
+
+  if (state !== ALL_INDIA) query.state = exactRegex(state);
+  if (course !== 'All') {
+    if (course === 'AIIMS') query.name = { $regex: 'AIIMS', $options: 'i' };
+    else query.course = exactRegex(course);
+  }
+  if (includeDream && dream !== 'All Colleges') query.name = dream;
+  else if (includeDistrict && district !== ALL_DISTRICTS) query.name = { $regex: escapeRegex(district), $options: 'i' };
+
+  return query;
+}
+
+async function findBestMatches(query, exam, category) {
+  const sortDirection = exam === '12th' ? -1 : 1;
+  return College.find(query)
+    .select('name state course cutoffs')
+    .sort({ ['cutoffs.' + category]: sortDirection, name: 1 })
+    .limit(30)
+    .lean();
+}
 
 exports.getPredictions = async (req, res) => {
-    try {
-        const { exam, rank, category, course, dream, state, district } = req.body;
-        const userValue = parseFloat(rank);
-        const examMode = exam || 'NEET'; 
-        
-        // 🌟 CHECK CACHE FIRST (0ms Response for repeated queries) 🌟
-        const cacheKey = `${examMode}-${userValue}-${category}-${course}-${dream}-${state}-${district}`;
-        if (predictionCache.has(cacheKey)) {
-            return res.status(200).json(predictionCache.get(cacheKey));
-        }
+  try {
+    const input = parsePredictionRequest(req.body);
+    const cacheKey = JSON.stringify(input);
+    const cached = predictionCache.get(cacheKey);
+    if (cached) return res.status(200).json(cached);
 
-        let strictQuery = { exam: examMode };
-        
-        if (examMode === '12th') {
-            strictQuery[`cutoffs.${category}`] = { $lte: userValue, $gt: 0 };
-        } else {
-            strictQuery[`cutoffs.${category}`] = { $gte: userValue, $gt: 0 }; 
-        }
-        
-        if (state && state !== 'All India (Any State)') {
-            strictQuery.state = { $regex: new RegExp(`^${state}$`, 'i') }; // Exact match is faster
-        }
+    let isFallback = false;
+    let colleges = await findBestMatches(buildQuery(input), input.exam, input.category);
 
-        let andConditions = [];
-
-        if (course && course !== 'All') {
-            if (course === 'AIIMS') andConditions.push({ name: { $regex: 'AIIMS', $options: 'i' } });
-            else strictQuery.course = { $regex: new RegExp(`^${course}$`, 'i') };
-        }
-
-        if (dream && dream !== 'All Colleges') {
-            andConditions.push({ name: dream }); 
-        } else {
-            if (district && district !== 'All Districts') {
-                andConditions.push({ name: { $regex: district, $options: 'i' } });
-            }
-        }
-
-        if (andConditions.length > 0) strictQuery.$and = andConditions;
-
-        let isFallback = false;
-        // 🚀 .lean() makes Mongoose 5x faster by returning plain JSON objects 🚀
-        let colleges = await College.find(strictQuery).lean().limit(30);
-
-        // 🌟 FALLBACK ENGINE
-        if (colleges.length === 0) {
-            isFallback = true; 
-            let fallbackQuery = { exam: examMode };
-            
-            if (examMode === '12th') fallbackQuery[`cutoffs.${category}`] = { $lte: userValue, $gt: 0 };
-            else fallbackQuery[`cutoffs.${category}`] = { $gte: userValue, $gt: 0 };
-            
-            if (state && state !== 'All India (Any State)') {
-                fallbackQuery.state = { $regex: new RegExp(`^${state}$`, 'i') };
-            }
-
-            if (course && course !== 'All') {
-                if (course === 'AIIMS') fallbackQuery.name = { $regex: 'AIIMS', $options: 'i' };
-                else fallbackQuery.course = { $regex: new RegExp(`^${course}$`, 'i') };
-            }
-            colleges = await College.find(fallbackQuery).lean().limit(30);
-
-            if (colleges.length === 0) {
-                let pureFallback = { exam: examMode };
-                if (examMode === '12th') pureFallback[`cutoffs.${category}`] = { $lte: userValue, $gt: 0 };
-                else pureFallback[`cutoffs.${category}`] = { $gte: userValue, $gt: 0 };
-                
-                if (state && state !== 'All India (Any State)') {
-                    pureFallback.state = { $regex: new RegExp(`^${state}$`, 'i') };
-                }
-
-                colleges = await College.find(pureFallback).lean().limit(30);
-            }
-        }
-
-        if (colleges.length === 0) {
-            const nullResponse = { success: true, colleges: [], isFallback: false };
-            predictionCache.set(cacheKey, nullResponse);
-            return res.status(200).json(nullResponse); 
-        }
-
-        let matchedColleges = colleges.map(college => {
-            const cutoff = college.cutoffs[category]; 
-            let probability = "Borderline 🟡";
-
-            // 🌟 SMART PROBABILITY CALCULATION
-            if (examMode === '12th') {
-                if ((userValue - cutoff) >= 2) probability = "Safe Zone 🟢";
-            } else {
-                if ((cutoff - userValue) > (cutoff * 0.05)) probability = "Safe Zone 🟢";
-            }
-
-            return {
-                id: college._id,
-                name: college.name,
-                state: college.state || "India",
-                course: college.course,
-                category: category,
-                currentCutoff: cutoff,
-                probability: probability,
-                tags: [college.course, category]
-            };
-        });
-
-        // 🌟 DYNAMIC SORTING
-        if (examMode === '12th') {
-            matchedColleges.sort((a, b) => b.currentCutoff - a.currentCutoff);
-        } else {
-            matchedColleges.sort((a, b) => a.currentCutoff - b.currentCutoff);
-        }
-
-        const finalResponse = { success: true, isFallback: isFallback, totalFound: matchedColleges.length, colleges: matchedColleges };
-        
-        // Save to cache before sending
-        predictionCache.set(cacheKey, finalResponse);
-        res.status(200).json(finalResponse);
-
-    } catch (error) {
-        console.error("Prediction Error:", error);
-        res.status(500).json({ success: false, message: "Server Error." });
+    if (!colleges.length) {
+      isFallback = true;
+      colleges = await findBestMatches(buildQuery(input, { includeDream: false }), input.exam, input.category);
     }
+    if (!colleges.length) {
+      colleges = await findBestMatches(buildQuery(input, { includeDream: false, includeDistrict: false }), input.exam, input.category);
+    }
+
+    const collegesWithProbability = colleges.map((college) => {
+      const cutoff = Number(college.cutoffs?.[input.category] || 0);
+      const safe = input.exam === '12th'
+        ? input.rank - cutoff >= 2
+        : cutoff - input.rank > cutoff * 0.05;
+      return {
+        id: String(college._id),
+        name: college.name,
+        state: college.state || 'India',
+        course: college.course,
+        category: input.category,
+        currentCutoff: cutoff,
+        probability: safe ? 'Safe Zone 🟢' : 'Borderline 🟡',
+        tags: [college.course, input.category],
+      };
+    });
+
+    const response = {
+      success: true,
+      isFallback: isFallback && collegesWithProbability.length > 0,
+      totalFound: collegesWithProbability.length,
+      colleges: collegesWithProbability,
+    };
+    predictionCache.set(cacheKey, response);
+    return res.status(200).json(response);
+  } catch (error) {
+    const status = error.status || 500;
+    if (status === 500) console.error('Prediction error:', error);
+    return res.status(status).json({ success: false, message: status === 400 ? error.message : 'Server error.' });
+  }
 };
 
 exports.getDropdownOptions = async (req, res) => {
-    try {
-        const { course, state, district, exam } = req.body;
-        
-        // 🌟 CHECK CACHE FIRST 🌟
-        const cacheKey = `${exam || 'NEET'}-${course}-${state}-${district}`;
-        if (dropdownCache.has(cacheKey)) {
-            return res.status(200).json(dropdownCache.get(cacheKey));
-        }
+  try {
+    const input = parsePredictionRequest({ ...req.body, rank: req.body?.rank || 1 });
+    const cacheKey = JSON.stringify({ exam: input.exam, course: input.course, state: input.state, district: input.district });
+    const cached = dropdownCache.get(cacheKey);
+    if (cached) return res.status(200).json(cached);
 
-        let query = { exam: exam || 'NEET' }; 
-        let andConditions = [];
-
-        if (state && state !== 'All India (Any State)') {
-            query.state = { $regex: new RegExp(`^${state}$`, 'i') };
-        }
-
-        if (course && course !== 'All') {
-            if (course === 'AIIMS') andConditions.push({ name: { $regex: 'AIIMS', $options: 'i' } });
-            else query.course = { $regex: new RegExp(`^${course}$`, 'i') };
-        }
-
-        if (district && district !== 'All Districts') {
-            andConditions.push({ name: { $regex: district, $options: 'i' } });
-        }
-
-        if (andConditions.length > 0) query.$and = andConditions;
-
-        // .select() + .lean() = Lightning fast queries
-        const colleges = await College.find(query).select('name -_id').lean().limit(1500);
-        const names = [...new Set(colleges.map(c => c.name))].sort();
-
-        const response = { success: true, names };
-        dropdownCache.set(cacheKey, response); // Cache it
-        
-        res.status(200).json(response);
-    } catch (error) {
-        console.error("Dropdown Fetch Error:", error);
-        res.status(500).json({ success: false, error: error.message });
+    const query = { exam: input.exam };
+    if (input.state !== ALL_INDIA) query.state = exactRegex(input.state);
+    if (input.course !== 'All') {
+      if (input.course === 'AIIMS') query.name = { $regex: 'AIIMS', $options: 'i' };
+      else query.course = exactRegex(input.course);
     }
+    if (input.district !== ALL_DISTRICTS) query.name = { $regex: escapeRegex(input.district), $options: 'i' };
+
+    const colleges = await College.find(query).select('name -_id').limit(1_500).lean();
+    const response = { success: true, names: [...new Set(colleges.map((college) => college.name))].sort() };
+    dropdownCache.set(cacheKey, response);
+    return res.status(200).json(response);
+  } catch (error) {
+    const status = error.status || 500;
+    return res.status(status).json({ success: false, message: status === 400 ? error.message : 'Unable to load colleges.' });
+  }
+};
+
+exports.clearPredictorCaches = () => {
+  predictionCache.clear();
+  dropdownCache.clear();
 };

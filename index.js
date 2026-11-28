@@ -19,6 +19,8 @@ require('dotenv').config();
 const Blog        = require('./models/Blog');
 const LiveChat    = require('./models/LiveChat');
 const LiveRequest = require('./models/LiveRequest');
+const LiveAgent   = require('./models/LiveAgent');
+const { isAdmin } = require('./middleware/firebaseAuth');
 const { setLiveIO }                  = require('./services/liveSocketHub');
 const { startLiveOfferTimeoutJob }   = require('./jobs/liveOfferTimeoutJob');
 const { startFirestoreLiveBridge }   = require('./jobs/firestoreLiveBridge');
@@ -136,11 +138,6 @@ const buildSocketMessage = (data = {}) => ({
 // ─────────────────────────────────────────────
 // SEO — STRUCTURED DATA & SITEMAP HELPERS
 // ─────────────────────────────────────────────
-
-/**
- * Builds the complete sitemap XML string.
- * Extracted so the route handler can call it independently and it's testable.
- */
 const buildSitemapXml = (blogs) => {
   const today = new Date().toISOString().split('T')[0];
 
@@ -249,18 +246,18 @@ const connectMongoDB = async () => {
     console.error('MONGO_URI is missing.');
     return;
   }
-  
+
   const options = {
-    serverSelectionTimeoutMS: 15000,  // Increased to allow DNS resolution
+    serverSelectionTimeoutMS: 15000,
     socketTimeoutMS:          45000,
     connectTimeoutMS:         10000,
-    maxPoolSize:              20,     // handles concurrent socket queries
-    minPoolSize:              5,      // keep warm connections alive
+    maxPoolSize:              20,
+    minPoolSize:              5,
     maxIdleTimeMS:            60000,
     heartbeatFrequencyMS:     10000,
     retryWrites:              true,
     retryReads:               true,
-    family:                   4       // Force IPv4 to fix random DNS drops
+    family:                   4
   };
 
   try {
@@ -268,8 +265,6 @@ const connectMongoDB = async () => {
     console.log('✅ MongoDB Atlas connected successfully');
   } catch (error) {
     console.error('❌ MongoDB initial connection error:', error.message);
-    // Resolving silently so Promise.all in startServer doesn't crash the nodemon process.
-    // It will schedule a retry in the background.
     setTimeout(() => {
       connectMongoDB().catch(e => console.error('MongoDB retry failed:', e.message));
     }, 5000);
@@ -301,7 +296,6 @@ app.set('trust proxy', 1);
 app.use(
   helmet({
     crossOriginResourcePolicy: { policy: 'cross-origin' },
-    // Only enforce CSP in production — avoids breaking local dev
     contentSecurityPolicy: IS_PROD
       ? {
           directives: {
@@ -316,7 +310,6 @@ app.use(
           },
         }
       : false,
-    // Let Googlebot access pages
     referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
   })
 );
@@ -390,7 +383,7 @@ app.use(express.urlencoded({ extended: true, limit: process.env.URLENCODED_BODY_
 app.use(compression({
   threshold: 1024,
   filter: (req, res) => {
-    if (req.headers.accept === 'text/event-stream') return false; // SSE
+    if (req.headers.accept === 'text/event-stream') return false;
     return compression.filter(req, res);
   },
 }));
@@ -423,26 +416,14 @@ app.locals.io = io;
 // ─────────────────────────────────────────────
 // SOCKET HELPERS
 // ─────────────────────────────────────────────
-
-/**
- * Emit message to a room using ONE canonical event.
- * The client should listen for 'receive_message'.
- * Legacy aliases kept for backward-compat during rollout — remove once
- * all clients are updated.
- */
 const emitMessageToRoom = (roomId, message) => {
   const payload = { ...message, roomId };
   io.to(roomId).emit('receive_message',   payload);
-  // TODO: remove these three lines once all frontend clients listen on 'receive_message'
   io.to(roomId).emit('receiveMessage',    payload);
   io.to(roomId).emit('chat:new_message',  payload);
   io.to(roomId).emit('live:message',      payload);
 };
 
-/**
- * Send only the most recent INITIAL_HISTORY_SIZE messages on join.
- * The client can request older messages via 'load_history'.
- */
 const emitHistoryToSocket = (socket, messages = [], roomId = '') => {
   const recent  = messages.slice(-INITIAL_HISTORY_SIZE);
   const hasMore = messages.length > INITIAL_HISTORY_SIZE;
@@ -453,17 +434,11 @@ const emitHistoryToSocket = (socket, messages = [], roomId = '') => {
   socket.emit('live:chat_history',  { roomId, messages: recent, hasMore });
 };
 
-/**
- * Resolve LiveRequest metadata for a room.
- * Results are cached in-process for 10 minutes to avoid N+1 DB queries
- * on every message in an active chat session.
- */
 const getRequestMetaForRoom = async (roomId) => {
   const cached = roomMetaCache.get(roomId);
   if (cached) return cached;
 
   try {
-    // Strip known prefixes to get the canonical ID
     const canonical = roomId.replace(/^(live:|request:|room:|room_)/, '');
     const isObjectId = /^[0-9a-fA-F]{24}$/.test(canonical);
 
@@ -529,6 +504,81 @@ const saveSocketMessage = async (roomId, rawMessage, roomMeta = {}) => {
 };
 
 // ─────────────────────────────────────────────
+// SOCKET.IO AUTHORIZATION
+// ─────────────────────────────────────────────
+const findLiveRequestForSocketRoom = async (roomId) => {
+  const canonical = normalizeRoomId(roomId).replace(/^(live:|request:|room:|room_)/, '');
+  if (!canonical) return null;
+  const query = { $or: [{ firebaseRequestId: canonical }] };
+  if (/^[0-9a-fA-F]{24}$/.test(canonical)) query.$or.push({ _id: canonical });
+  return LiveRequest.findOne(query).lean();
+};
+
+const findSocketAgent = async (identity = {}) => {
+  const uid = String(identity.uid || '');
+  const email = String(identity.email || '').toLowerCase();
+  if (!uid && !email) return null;
+  return LiveAgent.findOne({
+    $or: [
+      ...(uid ? [{ firebaseUid: uid }] : []),
+      ...(email ? [{ email }] : []),
+    ],
+  }).lean();
+};
+
+const authorizeSocketRoom = async (socket, roomId) => {
+  const cleanRoomId = normalizeRoomId(roomId);
+  const request = await findLiveRequestForSocketRoom(cleanRoomId);
+  if (!request) return { ok: false, message: 'Live request not found.' };
+
+  const identity = socket.data.auth || {};
+  const uid = String(identity.uid || '');
+  if (isAdmin(identity)) {
+    return {
+      ok: true,
+      request,
+      roomId: cleanRoomId,
+      role: 'admin',
+      senderId: uid,
+      senderName: sanitizeString(identity.name || identity.email || 'Administrator', 80),
+    };
+  }
+
+  if (uid && [request.firebaseUserId, request.userId].map(String).includes(uid)) {
+    return {
+      ok: true,
+      request,
+      roomId: cleanRoomId,
+      role: 'student',
+      senderId: uid,
+      senderName: sanitizeString(request.name || 'Student', 80),
+    };
+  }
+
+  const agent = await findSocketAgent(identity);
+  const assignedAgentIds = [request.acceptedAgentId, request.offerAgentId].filter(Boolean).map(String);
+  if (agent && assignedAgentIds.includes(String(agent._id))) {
+    return {
+      ok: true,
+      request,
+      agent,
+      roomId: cleanRoomId,
+      role: 'agent',
+      senderId: String(agent._id),
+      senderName: sanitizeString(agent.name || 'EduFill Agent', 80),
+    };
+  }
+
+  return { ok: false, message: 'You do not have access to this chat.' };
+};
+
+const emitSocketError = (socket, ack, message) => {
+  const payload = { success: false, message };
+  socket.emit('chat_error', payload);
+  if (typeof ack === 'function') ack(payload);
+};
+
+// ─────────────────────────────────────────────
 // SOCKET.IO EVENT HANDLERS
 // ─────────────────────────────────────────────
 io.on('connection', (socket) => {
@@ -536,33 +586,31 @@ io.on('connection', (socket) => {
 
   // ── join_room ──────────────────────────────
   const joinRoomHandler = async (data = {}, ack) => {
-    const roomId      = resolveRoomId(data);
-    const studentName = sanitizeString(data?.studentName || data?.name || 'Student', 80);
-    const agentName   = sanitizeString(data?.agentName || 'Expert Agent', 80);
+    const roomId = resolveRoomId(data);
 
     if (!roomId) {
-      const res = { success: false, message: 'roomId/requestId is required.' };
-      socket.emit('chat_error', res);
-      if (typeof ack === 'function') ack(res);
-      return;
+      return emitSocketError(socket, ack, 'roomId/requestId is required.');
     }
 
-    socket.join(roomId);
-
     try {
+      const access = await authorizeSocketRoom(socket, roomId);
+      if (!access.ok) return emitSocketError(socket, ack, access.message);
+
+      socket.join(access.roomId);
+      socket.data.liveRooms.set(access.roomId, access);
       const requestMeta = await getRequestMetaForRoom(roomId);
       const chatRoom    = await LiveChat.findOneAndUpdate(
-        { roomId },
+        { roomId: access.roomId },
         {
           $set: { updatedAt: new Date(), isClosed: false },
           $setOnInsert: {
-            roomId,
-            requestId:         requestMeta.requestId         || data.requestId         || '',
-            firebaseRequestId: requestMeta.firebaseRequestId  || data.firebaseRequestId || '',
-            studentId:         requestMeta.studentId          || data.studentId         || '',
-            agentId:           requestMeta.agentId            || data.agentId           || data.employeeId || '',
-            studentName:       requestMeta.studentName        || studentName,
-            agentName:         requestMeta.agentName          || agentName,
+            roomId:            access.roomId,
+            requestId:         requestMeta.requestId         || String(access.request._id),
+            firebaseRequestId: requestMeta.firebaseRequestId  || access.request.firebaseRequestId || '',
+            studentId:         requestMeta.studentId          || access.request.firebaseUserId || access.request.userId || '',
+            agentId:           requestMeta.agentId            || String(access.request.acceptedAgentId || access.request.offerAgentId || ''),
+            studentName:       requestMeta.studentName        || access.request.name || 'Student',
+            agentName:         requestMeta.agentName          || access.request.acceptedAgentName || access.request.offerAgentName || 'Expert Agent',
             messages:          [],
           },
         },
@@ -570,15 +618,13 @@ io.on('connection', (socket) => {
       ).lean();
 
       const messages = chatRoom?.messages || [];
-      emitHistoryToSocket(socket, messages, roomId);
+      emitHistoryToSocket(socket, messages, access.roomId);
 
-      const res = { success: true, roomId, messages: messages.slice(-INITIAL_HISTORY_SIZE) };
+      const res = { success: true, roomId: access.roomId, messages: messages.slice(-INITIAL_HISTORY_SIZE) };
       if (typeof ack === 'function') ack(res);
     } catch (err) {
       console.error('join_room error:', err.message);
-      const res = { success: false, message: 'Could not join chat room.', error: err.message };
-      socket.emit('chat_error', res);
-      if (typeof ack === 'function') ack(res);
+      emitSocketError(socket, ack, 'Could not join chat room.');
     }
   };
 
@@ -586,31 +632,40 @@ io.on('connection', (socket) => {
   const sendMessageHandler = async (data = {}, ack) => {
     const roomId = resolveRoomId(data);
     try {
-      const messageObj = await saveSocketMessage(roomId, data);
-      emitMessageToRoom(roomId, messageObj);
-      const res = { success: true, roomId, message: messageObj };
+      const access = await authorizeSocketRoom(socket, roomId);
+      if (!access.ok) return emitSocketError(socket, ack, access.message);
+
+      const messageObj = await saveSocketMessage(access.roomId, {
+        roomId: access.roomId,
+        requestId: String(access.request._id),
+        firebaseRequestId: access.request.firebaseRequestId || '',
+        senderId: access.senderId,
+        senderName: access.senderName,
+        senderType: access.role,
+        text: data.text || data.message || data.content || '',
+      });
+      emitMessageToRoom(access.roomId, messageObj);
+      const res = { success: true, roomId: access.roomId, message: messageObj };
       if (typeof ack === 'function') ack(res);
     } catch (err) {
       console.error('send_message error:', err.message);
-      const res = {
-        success: false,
-        message: err.status === 400 ? err.message : 'Message could not be sent.',
-        error:   err.message,
-      };
-      socket.emit('chat_error', res);
-      if (typeof ack === 'function') ack(res);
+      emitSocketError(socket, ack, err.status === 400 ? err.message : 'Message could not be sent.');
     }
   };
 
   // ── load_history (pagination) ──────────────
   socket.on('load_history', async ({ roomId, skip = 0 } = {}, ack) => {
     const cleanId = normalizeRoomId(roomId);
-    if (!cleanId) return;
+    if (!cleanId) return emitSocketError(socket, ack, 'roomId/requestId is required.');
     try {
+      const access = await authorizeSocketRoom(socket, cleanId);
+      if (!access.ok) return emitSocketError(socket, ack, access.message);
+
+      const safeSkip = Math.min(Math.max(Number(skip) || 0, 0), MAX_SOCKET_HISTORY_MESSAGES);
       const chat    = await LiveChat.findOne({ roomId: cleanId }).select('messages').lean();
       const all     = chat?.messages || [];
-      const page    = all.slice(Math.max(0, all.length - INITIAL_HISTORY_SIZE - skip), all.length - skip);
-      const payload = { roomId: cleanId, messages: page, hasMore: (all.length - INITIAL_HISTORY_SIZE - skip) > 0 };
+      const page    = all.slice(Math.max(0, all.length - INITIAL_HISTORY_SIZE - safeSkip), all.length - safeSkip);
+      const payload = { roomId: cleanId, messages: page, hasMore: (all.length - INITIAL_HISTORY_SIZE - safeSkip) > 0 };
       socket.emit('history_page', payload);
       if (typeof ack === 'function') ack(payload);
     } catch (err) {
@@ -618,7 +673,6 @@ io.on('connection', (socket) => {
     }
   });
 
-  // Register listeners with all known event name aliases
   ['join_room', 'joinRoom', 'chat:join', 'live:join_room'].forEach((e) => socket.on(e, joinRoomHandler));
   ['send_message', 'sendMessage', 'chat:send', 'live:send_message'].forEach((e) => socket.on(e, sendMessageHandler));
 
@@ -636,7 +690,6 @@ io.on('connection', (socket) => {
       message: 'Form completed successfully. Chat secured & closed.',
     });
 
-    // Evict from meta cache when room closes
     roomMetaCache.del(roomId);
 
     try {
@@ -685,8 +738,6 @@ io.on('connection', (socket) => {
 
 // ─────────────────────────────────────────────
 // LAZY ROUTE LOADER
-// Avoids parsing/compiling all route modules at startup.
-// Each route module is loaded on first request and cached by Node's require cache.
 // ─────────────────────────────────────────────
 const lazyRoute = (routePath) => {
   let router = null;
@@ -699,8 +750,6 @@ const lazyRoute = (routePath) => {
 // ─────────────────────────────────────────────
 // ROUTES
 // ─────────────────────────────────────────────
-
-// Health endpoints — no DB, instant response (used by anti-sleep ping too)
 app.get('/', (req, res) => {
   res.setHeader('Cache-Control', 'no-cache');
   res.status(200).send('EduFill Backend is Secure, Live & Optimized!');
@@ -724,10 +773,11 @@ app.get('/api/health', (req, res) => {
 });
 
 // ── API routes (lazy-loaded) ──────────────────
-app.use('/api/colleges', lazyRoute('./routes/collegeRoutes'));
-app.use('/api/blogs',    lazyRoute('./routes/blogRoutes'));
-app.use('/api/exams',    lazyRoute('./routes/examRoutes'));
-app.use('/api/live',     lazyRoute('./routes/liveConnectRoutes'));
+app.use('/api/colleges',      lazyRoute('./routes/collegeRoutes'));
+app.use('/api/blogs',         lazyRoute('./routes/blogRoutes'));
+app.use('/api/exams',         lazyRoute('./routes/examRoutes'));
+app.use('/api/live',          lazyRoute('./routes/liveConnectRoutes'));
+app.use('/api/notifications', lazyRoute('./routes/notificationRoutes'));
 
 // ── Sitemap — with 1-hour in-memory cache ────────────────────────────────────
 app.get('/sitemap.xml', async (req, res) => {
@@ -748,17 +798,16 @@ app.get('/sitemap.xml', async (req, res) => {
     res.status(200).send(xml);
   } catch (err) {
     console.error('Sitemap error:', err.message);
-    // Serve stale cache rather than returning 500 (better for SEO)
     const stale = sitemapCache.get(CACHE_KEY);
     if (stale) return res.status(200).send(stale);
     res.status(500).send('Error generating sitemap');
   }
 });
 
-// ── robots.txt — served dynamically so you can update without a deploy ────────
+// ── robots.txt ────────────────────────────────────────────────────────────────
 app.get('/robots.txt', (req, res) => {
   res.setHeader('Content-Type',  'text/plain');
-  res.setHeader('Cache-Control', 'public, max-age=86400'); // cache 24 hours
+  res.setHeader('Cache-Control', 'public, max-age=86400');
   res.status(200).send(
     [
       'User-agent: *',
@@ -791,8 +840,6 @@ app.use((err, req, res, _next) => {
 
 // ─────────────────────────────────────────────
 // ANTI-SLEEP SELF-PING  (Render Free Plan keep-alive)
-// Pings every 5 minutes — well inside Render's 15-minute sleep threshold.
-// Fires immediately once on startup, then on interval.
 // ─────────────────────────────────────────────
 const PING_INTERVAL_MS = 5 * 60_000;
 
@@ -814,21 +861,17 @@ const pingServer = (url, retries = 3) => {
 
 const startAntiSleep = () => {
   if (!SERVER_URL || !IS_PROD) return;
-  pingServer(SERVER_URL);                          // immediate first ping on startup
+  pingServer(SERVER_URL);
   const timer = setInterval(() => pingServer(SERVER_URL), PING_INTERVAL_MS);
   timer.unref?.();
   console.log(`Anti-sleep ping active: ${SERVER_URL} every ${PING_INTERVAL_MS / 60_000} min`);
 };
 
 // ─────────────────────────────────────────────
-// SERVER STARTUP — sequential, reliable, fast
-// MongoDB + Firebase init in parallel BEFORE the
-// server starts accepting requests so the first
-// real request never pays connection setup costs.
+// SERVER STARTUP
 // ─────────────────────────────────────────────
 const startServer = async () => {
   try {
-    // Init DB + Firebase in parallel — saves 300–800ms on cold start
     const [, db] = await Promise.all([
       connectMongoDB(),
       initFirebase(),
@@ -839,8 +882,6 @@ const startServer = async () => {
     server.listen(PORT, () => {
       console.log(`Server running on port ${PORT} in ${NODE_ENV} mode`);
 
-      // Defer background jobs so the event loop is free to handle
-      // the first incoming requests immediately after listen()
       setImmediate(() => {
         try { startLiveOfferTimeoutJob(); }
         catch (e) { console.error('Live offer job failed:', e.message); }
@@ -873,7 +914,6 @@ const gracefulShutdown = async (signal) => {
     }
     process.exit(0);
   });
-  // Force exit if graceful shutdown takes too long
   setTimeout(() => process.exit(1), 10_000).unref?.();
 };
 
@@ -887,4 +927,17 @@ process.on('unhandledRejection', (reason) => {
 process.on('uncaughtException', (err) => {
   console.error('Uncaught exception:', err);
   process.exit(1);
+});
+
+io.use(async (socket, next) => {
+  const token = String(socket.handshake.auth?.token || '').trim();
+  if (!token || !admin.apps?.length) return next(new Error('Unauthorized socket connection.'));
+
+  try {
+    socket.data.auth = await admin.auth().verifyIdToken(token, true);
+    socket.data.liveRooms = new Map();
+    return next();
+  } catch (_) {
+    return next(new Error('Unauthorized socket connection.'));
+  }
 });

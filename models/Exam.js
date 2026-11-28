@@ -63,12 +63,15 @@ const examSchema = new mongoose.Schema(
 // High-Performance Compound Indexes for fast crawler discovery
 examSchema.index({ status: 1, lastDate: -1 });
 examSchema.index({ category: 1, status: 1 });
-// (Duplicate slug index yahan se delete kar diya gaya hai)
 examSchema.index({
   title: 'text',
   department: 'text',
   keywords: 'text',
   shortInfo: 'text',
 });
+
+// 🚀 LATEST FUNCTION: AUTO-DELETE EXPIRED EXAMS 🚀
+// MongoDB automatically deletes the record exactly 3 days (259200 seconds) after the 'lastDate'.
+examSchema.index({ lastDate: 1 }, { expireAfterSeconds: 259200 });
 
 module.exports = mongoose.model('Exam', examSchema);

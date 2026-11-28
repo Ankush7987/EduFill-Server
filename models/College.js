@@ -15,4 +15,11 @@ const collegeSchema = new mongoose.Schema({
     }
 });
 
+// These indexes support the public predictor's first-pass filters. Create them
+// in Atlas during a low-traffic window if the collection is already large.
+for (const category of ['General', 'OBC', 'EWS', 'SC', 'ST']) {
+  collegeSchema.index({ exam: 1, state: 1, course: 1, [`cutoffs.${category}`]: 1 });
+}
+collegeSchema.index({ exam: 1, name: 1, course: 1 });
+
 module.exports = mongoose.model('College', collegeSchema);

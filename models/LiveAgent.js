@@ -3,6 +3,7 @@ const mongoose = require('mongoose');
 const liveAgentSchema = new mongoose.Schema({
   // Existing Firestore Employees document id can be stored here.
   employeeId: { type: String, trim: true, index: true, unique: true, sparse: true },
+  firebaseUid: { type: String, trim: true, index: true, unique: true, sparse: true },
 
   name: { type: String, trim: true, required: true },
   phone: { type: String, trim: true },
@@ -43,5 +44,6 @@ liveAgentSchema.index({
   lastHeartbeatAt: 1,
   lastLiveOfferAt: 1,
 });
+liveAgentSchema.index({ email: 1 });
 
 module.exports = mongoose.model('LiveAgent', liveAgentSchema);

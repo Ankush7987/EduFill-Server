@@ -6,6 +6,13 @@ const LiveOffer = require('../models/LiveOffer');
 const LiveChat = require('../models/LiveChat');
 const firebaseStudentAuth = require('../middleware/firebaseStudentAuth');
 const {
+  firebaseAuth,
+  requireAdmin,
+  requireAgent,
+  requireInternalKey,
+  isAdmin,
+} = require('../middleware/firebaseAuth');
+const {
   routeRequestToNextAgent,
   acceptRequest,
   skipRequest,
@@ -22,7 +29,9 @@ function ok(res, data = {}) {
 }
 
 function fail(res, status, message, error = null) {
-  return res.status(status).json({ success: false, message, error: error?.message });
+  const payload = { success: false, message };
+  if (process.env.NODE_ENV !== 'production' && error?.message) payload.error = error.message;
+  return res.status(status).json(payload);
 }
 
 function hasDocs(docs = {}) {
@@ -73,22 +82,87 @@ function getRoomIdFromRequest(req) {
   );
 }
 
+const isObjectId = (value) => /^[0-9a-fA-F]{24}$/.test(String(value || ''));
+
+function agentMatchesIdentity(agent, identity = {}) {
+  if (!agent || !identity?.uid) return false;
+  const email = String(identity.email || '').toLowerCase();
+  const claimEmployeeId = String(identity.employeeId || identity.employee_id || '');
+  return String(agent.firebaseUid || '') === String(identity.uid)
+    || (email && String(agent.email || '').toLowerCase() === email)
+    || (claimEmployeeId && String(agent.employeeId || '') === claimEmployeeId);
+}
+
+async function findAgentByKey(key) {
+  const filter = isObjectId(key) ? { _id: key } : { employeeId: sanitizeString(key, 120) };
+  return LiveAgent.findOne(filter);
+}
+
+async function requireAgentOwnership(req, res, next) {
+  try {
+    const agent = await findAgentByKey(req.params.agentKey);
+    if (!agent) return fail(res, 404, 'Agent not found.');
+    if (!isAdmin(req.auth) && !agentMatchesIdentity(agent, req.auth)) {
+      return fail(res, 403, 'You do not have access to this agent account.');
+    }
+    req.liveAgent = agent;
+    return next();
+  } catch (error) {
+    return fail(res, 500, 'Unable to verify agent access.', error);
+  }
+}
+
+async function findRequestForRoom(roomId) {
+  const candidates = makeRoomCandidates(roomId);
+  const mongoId = candidates.find(isObjectId);
+  return LiveRequest.findOne({
+    $or: [
+      ...(mongoId ? [{ _id: mongoId }] : []),
+      { firebaseRequestId: { $in: candidates } },
+    ],
+  });
+}
+
+async function authorizeChatAccess(req, res, next) {
+  try {
+    const roomId = getRoomIdFromRequest(req);
+    if (!roomId) return fail(res, 400, 'roomId/requestId is required.');
+
+    const request = await findRequestForRoom(roomId);
+    if (!request) return fail(res, 404, 'Live request not found.');
+
+    const userId = String(req.auth.uid || '');
+    if (isAdmin(req.auth)) {
+      req.liveChat = { roomId, request, role: 'admin', senderId: userId, senderName: sanitizeString(req.auth.name || req.auth.email || 'Administrator', 80) };
+      return next();
+    }
+    if (userId && [request.firebaseUserId, request.userId].map(String).includes(userId)) {
+      req.liveChat = { roomId, request, role: 'student', senderId: userId, senderName: sanitizeString(request.name || 'Student', 80) };
+      return next();
+    }
+
+    const agent = await LiveAgent.findOne({
+      $or: [{ firebaseUid: userId }, { email: String(req.auth.email || '').toLowerCase() }],
+    });
+    const assignedAgentIds = [request.acceptedAgentId, request.offerAgentId].filter(Boolean).map(String);
+    if (agent && agentMatchesIdentity(agent, req.auth) && assignedAgentIds.includes(String(agent._id))) {
+      req.liveChat = { roomId, request, agent, role: 'agent', senderId: String(agent._id), senderName: sanitizeString(agent.name || 'EduFill Agent', 80) };
+      return next();
+    }
+
+    return fail(res, 403, 'You do not have access to this chat.');
+  } catch (error) {
+    return fail(res, 500, 'Unable to verify chat access.', error);
+  }
+}
+
 function buildRestMessage(req) {
   const body = req.body || {};
+  const identity = req.liveChat;
   return {
-    senderId: sanitizeString(
-      body.senderId ||
-      body.userId ||
-      body.studentId ||
-      body.agentId ||
-      body.employeeId ||
-      req.headers['x-user-id'] ||
-      req.headers['x-agent-id'] ||
-      '',
-      120
-    ),
-    senderName: sanitizeString(body.senderName || body.name || body.studentName || body.agentName || req.headers['x-agent-name'] || '', 80),
-    senderType: normalizeSenderType(body.senderType || body.senderRole || body.role || body.type || req.headers['x-sender-type']),
+    senderId: sanitizeString(identity?.senderId || '', 120),
+    senderName: sanitizeString(identity?.senderName || '', 80),
+    senderType: normalizeSenderType(identity?.role || 'student'),
     text: sanitizeString(body.text || body.message || body.content || '', MAX_CHAT_MESSAGE_LENGTH),
     timestamp: new Date(),
   };
@@ -142,7 +216,7 @@ function emitChatMessage(req, roomId, message) {
 // POST /api/live/request/:requestId/chat/message
 // ===========================
 
-router.get(['/chat/:roomId', '/chat/:roomId/messages', '/request/:requestId/chat', '/request/:requestId/messages'], async (req, res) => {
+router.get(['/chat/:roomId', '/chat/:roomId/messages', '/request/:requestId/chat', '/request/:requestId/messages'], firebaseAuth, authorizeChatAccess, async (req, res) => {
   try {
     const roomId = getRoomIdFromRequest(req);
     if (!roomId) return fail(res, 400, 'roomId/requestId is required.');
@@ -160,7 +234,7 @@ router.get(['/chat/:roomId', '/chat/:roomId/messages', '/request/:requestId/chat
   }
 });
 
-router.post(['/chat/:roomId/message', '/chat/:roomId/messages', '/request/:requestId/chat/message', '/request/:requestId/messages'], async (req, res) => {
+router.post(['/chat/:roomId/message', '/chat/:roomId/messages', '/request/:requestId/chat/message', '/request/:requestId/messages'], firebaseAuth, authorizeChatAccess, async (req, res) => {
   try {
     const roomId = getRoomIdFromRequest(req);
     const message = buildRestMessage(req);
@@ -179,12 +253,12 @@ router.post(['/chat/:roomId/message', '/chat/:roomId/messages', '/request/:reque
         },
         $setOnInsert: {
           roomId,
-          requestId: meta.requestId || req.body.requestId || '',
-          firebaseRequestId: meta.firebaseRequestId || req.body.firebaseRequestId || '',
-          studentId: meta.studentId || req.body.studentId || '',
-          agentId: meta.agentId || req.body.agentId || req.body.employeeId || '',
-          studentName: sanitizeString(meta.studentName || req.body.studentName || 'Student', 80),
-          agentName: sanitizeString(meta.agentName || req.body.agentName || 'Expert Agent', 80),
+          requestId: meta.requestId || String(req.liveChat.request._id),
+          firebaseRequestId: meta.firebaseRequestId || req.liveChat.request.firebaseRequestId || '',
+          studentId: meta.studentId || req.liveChat.request.firebaseUserId || req.liveChat.request.userId || '',
+          agentId: meta.agentId || String(req.liveChat.request.acceptedAgentId || req.liveChat.request.offerAgentId || ''),
+          studentName: sanitizeString(meta.studentName || req.liveChat.request.name || 'Student', 80),
+          agentName: sanitizeString(meta.agentName || req.liveChat.request.acceptedAgentName || req.liveChat.request.offerAgentName || 'Expert Agent', 80),
           messages: [],
         },
         $push: {
@@ -316,19 +390,27 @@ router.patch(['/student/request/:id/cancel', '/student/live-requests/:id/cancel'
 
 // Agent panel should call this once after existing Firestore login.
 // Body: { employeeId, name, institute, phone, skills }
-router.post('/agent/sync', async (req, res) => {
+router.post('/agent/sync', firebaseAuth, requireAgent, async (req, res) => {
   try {
     const {
       employeeId,
       name,
       institute = 'Online',
       phone = '',
-      email = '',
       skills = ['ALL'],
       agentType: rawAgentType,
       isOnlineAgent,
     } = req.body;
     if (!employeeId || !name) return fail(res, 400, 'employeeId and name are required.');
+
+    const existing = await LiveAgent.findOne({ employeeId });
+    const claimedEmployeeId = String(req.auth.employeeId || req.auth.employee_id || '');
+    if (!isAdmin(req.auth) && existing && !agentMatchesIdentity(existing, req.auth)) {
+      return fail(res, 403, 'This employee account belongs to another user.');
+    }
+    if (!isAdmin(req.auth) && !existing && claimedEmployeeId !== String(employeeId)) {
+      return fail(res, 403, 'Only an administrator can create an agent account without a matching employeeId claim.');
+    }
 
     const typeText = String(rawAgentType || '').toLowerCase();
     const instituteText = String(institute || '').toLowerCase();
@@ -343,8 +425,9 @@ router.post('/agent/sync', async (req, res) => {
           employeeId,
           name,
           institute,
-          phone,
-          email,
+          phone: sanitizeString(phone, 30),
+          email: String(req.auth.email || '').toLowerCase(),
+          firebaseUid: req.auth.uid,
           skills: Array.isArray(skills) && skills.length ? skills : ['ALL'],
           agentType,
           active: true,
@@ -360,12 +443,9 @@ router.post('/agent/sync', async (req, res) => {
   }
 });
 
-router.patch(['/agent/:agentKey/live', '/agent/:agentKey/live-status'], async (req, res) => {
+router.patch(['/agent/:agentKey/live', '/agent/:agentKey/live-status'], firebaseAuth, requireAgent, requireAgentOwnership, async (req, res) => {
   try {
-    const key = req.params.agentKey;
     const { isLiveOnline } = req.body;
-
-    const filter = key.match(/^[0-9a-fA-F]{24}$/) ? { _id: key } : { employeeId: key };
 
     const liveSet = {
       isLiveOnline: Boolean(isLiveOnline),
@@ -375,7 +455,7 @@ router.patch(['/agent/:agentKey/live', '/agent/:agentKey/live-status'], async (r
     };
 
     const agent = await LiveAgent.findOneAndUpdate(
-      filter,
+      { _id: req.liveAgent._id },
       { $set: liveSet },
       { returnDocument: 'after' }
     );
@@ -393,26 +473,19 @@ router.patch(['/agent/:agentKey/live', '/agent/:agentKey/live-status'], async (r
   }
 });
 
-router.post('/agent/:agentKey/heartbeat', async (req, res) => {
+router.post('/agent/:agentKey/heartbeat', firebaseAuth, requireAgent, requireAgentOwnership, async (req, res) => {
   try {
-    const key = req.params.agentKey;
-    const filter = key.match(/^[0-9a-fA-F]{24}$/) ? { _id: key } : { employeeId: key };
-    await LiveAgent.updateOne(filter, { $set: { lastHeartbeatAt: new Date() } });
+    await LiveAgent.updateOne({ _id: req.liveAgent._id }, { $set: { lastHeartbeatAt: new Date() } });
     return ok(res);
   } catch (error) {
     return fail(res, 500, 'Heartbeat failed.', error);
   }
 });
 
-router.get('/agent/:agentKey/offers', async (req, res) => {
+router.get('/agent/:agentKey/offers', firebaseAuth, requireAgent, requireAgentOwnership, async (req, res) => {
   try {
-    const key = req.params.agentKey;
-    const filter = key.match(/^[0-9a-fA-F]{24}$/)
-      ? { offerAgentId: key }
-      : { offerAgentEmployeeId: key };
-
     const offers = await LiveRequest.find({
-      ...filter,
+      offerAgentId: req.liveAgent._id,
       status: STATUS.OFFERED,
       offerExpiresAt: { $gt: new Date() },
     }).sort({ offerExpiresAt: 1 });
@@ -423,15 +496,10 @@ router.get('/agent/:agentKey/offers', async (req, res) => {
   }
 });
 
-router.get('/agent/:agentKey/queue', async (req, res) => {
+router.get('/agent/:agentKey/queue', firebaseAuth, requireAgent, requireAgentOwnership, async (req, res) => {
   try {
-    const key = req.params.agentKey;
-    const filter = key.match(/^[0-9a-fA-F]{24}$/)
-      ? { acceptedAgentId: key }
-      : { acceptedAgentEmployeeId: key };
-
     const queue = await LiveRequest.find({
-      ...filter,
+      acceptedAgentId: req.liveAgent._id,
       status: { $in: [STATUS.ACCEPTED, STATUS.IN_PROGRESS] },
     }).sort({ acceptedAt: -1 });
 
@@ -441,14 +509,12 @@ router.get('/agent/:agentKey/queue', async (req, res) => {
   }
 });
 
-router.post('/agent/:agentKey/request/:requestId/accept', async (req, res) => {
+router.post('/agent/:agentKey/request/:requestId/accept', firebaseAuth, requireAgent, requireAgentOwnership, async (req, res) => {
   try {
-    const key = req.params.agentKey;
     const result = await acceptRequest({
-      requestId: req.params.requestId.match(/^[0-9a-fA-F]{24}$/) ? req.params.requestId : null,
-      firebaseRequestId: req.params.requestId.match(/^[0-9a-fA-F]{24}$/) ? null : req.params.requestId,
-      agentId: key.match(/^[0-9a-fA-F]{24}$/) ? key : null,
-      employeeId: key.match(/^[0-9a-fA-F]{24}$/) ? null : key,
+      requestId: isObjectId(req.params.requestId) ? req.params.requestId : null,
+      firebaseRequestId: isObjectId(req.params.requestId) ? null : req.params.requestId,
+      agentId: req.liveAgent._id,
     });
 
     return ok(res, { request: result });
@@ -457,14 +523,12 @@ router.post('/agent/:agentKey/request/:requestId/accept', async (req, res) => {
   }
 });
 
-router.post('/agent/:agentKey/request/:requestId/skip', async (req, res) => {
+router.post('/agent/:agentKey/request/:requestId/skip', firebaseAuth, requireAgent, requireAgentOwnership, async (req, res) => {
   try {
-    const key = req.params.agentKey;
     const result = await skipRequest({
-      requestId: req.params.requestId.match(/^[0-9a-fA-F]{24}$/) ? req.params.requestId : null,
-      firebaseRequestId: req.params.requestId.match(/^[0-9a-fA-F]{24}$/) ? null : req.params.requestId,
-      agentId: key.match(/^[0-9a-fA-F]{24}$/) ? key : null,
-      employeeId: key.match(/^[0-9a-fA-F]{24}$/) ? null : key,
+      requestId: isObjectId(req.params.requestId) ? req.params.requestId : null,
+      firebaseRequestId: isObjectId(req.params.requestId) ? null : req.params.requestId,
+      agentId: req.liveAgent._id,
       reason: req.body.reason || 'manual_skip',
     });
 
@@ -474,14 +538,12 @@ router.post('/agent/:agentKey/request/:requestId/skip', async (req, res) => {
   }
 });
 
-router.post('/agent/:agentKey/request/:requestId/complete', async (req, res) => {
+router.post('/agent/:agentKey/request/:requestId/complete', firebaseAuth, requireAgent, requireAgentOwnership, async (req, res) => {
   try {
-    const key = req.params.agentKey;
     const result = await completeRequest({
-      requestId: req.params.requestId.match(/^[0-9a-fA-F]{24}$/) ? req.params.requestId : null,
-      firebaseRequestId: req.params.requestId.match(/^[0-9a-fA-F]{24}$/) ? null : req.params.requestId,
-      agentId: key.match(/^[0-9a-fA-F]{24}$/) ? key : null,
-      employeeId: key.match(/^[0-9a-fA-F]{24}$/) ? null : key,
+      requestId: isObjectId(req.params.requestId) ? req.params.requestId : null,
+      firebaseRequestId: isObjectId(req.params.requestId) ? null : req.params.requestId,
+      agentId: req.liveAgent._id,
       applicationNumber: req.body.applicationNumber,
       legacySafe: req.body?.legacySafe === true,
     });
@@ -493,16 +555,14 @@ router.post('/agent/:agentKey/request/:requestId/complete', async (req, res) => 
 });
 
 
-router.post('/agent/:agentKey/unblock', async (req, res) => {
+router.post('/agent/:agentKey/unblock', firebaseAuth, requireAgent, requireAgentOwnership, async (req, res) => {
   try {
-    const key = req.params.agentKey;
     const result = await unblockAgent({
-      agentId: key.match(/^[0-9a-fA-F]{24}$/) ? key : null,
-      employeeId: key.match(/^[0-9a-fA-F]{24}$/) ? null : key,
-      requestId: req.body?.requestId && String(req.body.requestId).match(/^[0-9a-fA-F]{24}$/) ? req.body.requestId : null,
+      agentId: req.liveAgent._id,
+      requestId: req.body?.requestId && isObjectId(req.body.requestId) ? req.body.requestId : null,
       firebaseRequestId:
         req.body?.firebaseRequestId ||
-        (req.body?.requestId && !String(req.body.requestId).match(/^[0-9a-fA-F]{24}$/) ? req.body.requestId : null),
+        (req.body?.requestId && !isObjectId(req.body.requestId) ? req.body.requestId : null),
       applicationNumber: req.body?.applicationNumber || 'N/A',
       keepOnline: req.body?.keepOnline !== false,
     });
@@ -517,7 +577,7 @@ router.post('/agent/:agentKey/unblock', async (req, res) => {
 // ADMIN / DEBUG API
 // ===========================
 
-router.get('/admin/requests', async (req, res) => {
+router.get('/admin/requests', firebaseAuth, requireAdmin, async (req, res) => {
   try {
     const requests = await LiveRequest.find().sort({ createdAt: -1 }).limit(200).populate('offerAgentId acceptedAgentId');
     return ok(res, { requests });
@@ -526,7 +586,7 @@ router.get('/admin/requests', async (req, res) => {
   }
 });
 
-router.post('/admin/request/:id/dispatch', async (req, res) => {
+router.post('/admin/request/:id/dispatch', firebaseAuth, requireAdmin, async (req, res) => {
   try {
     const result = await routeRequestToNextAgent(req.params.id, { reason: 'admin_force_dispatch', force: true });
     return ok(res, { request: result });
@@ -536,7 +596,7 @@ router.post('/admin/request/:id/dispatch', async (req, res) => {
 });
 
 // Firestore bridge endpoint: use if frontend still creates Live_Form_Requests directly.
-router.post('/bridge/firestore-request/:firebaseRequestId', async (req, res) => {
+router.post('/bridge/firestore-request/:firebaseRequestId', requireInternalKey, async (req, res) => {
   try {
     const request = await mirrorFirestoreRequest(req.params.firebaseRequestId, req.body || {});
     return ok(res, { request });
