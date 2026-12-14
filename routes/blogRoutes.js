@@ -402,7 +402,7 @@ const checkDuplicateSlug = async ({ slug, currentIdOrSlug = '' }) => {
  */
 router.get('/sitemap.xml', async (req, res) => {
   try {
-    const blogs = await Blog.find({ status: 'Published' })
+    const blogs = await Blog.find({ status: 'Published', noIndex: { $ne: true } })
       .select('slug updatedAt publishedAt createdAt')
       .sort({ publishedAt: -1 })
       .lean();
@@ -629,6 +629,7 @@ router.post('/', verifyBlogAdmin, async (req, res) => {
     }
 
     const blog = await Blog.create(payload);
+    req.app.locals.invalidateSitemap?.();
 
     return res.status(201).json({
       success: true,
@@ -715,6 +716,7 @@ router.put('/:idOrSlug', verifyBlogAdmin, async (req, res) => {
     if (!blog) {
       return res.status(404).json({ success: false, message: 'Blog post not found.' });
     }
+    req.app.locals.invalidateSitemap?.();
 
     return res.status(200).json({
       success: true,
@@ -769,6 +771,7 @@ router.patch('/:idOrSlug', verifyBlogAdmin, async (req, res) => {
     if (!blog) {
       return res.status(404).json({ success: false, message: 'Blog post not found.' });
     }
+    req.app.locals.invalidateSitemap?.();
 
     return res.status(200).json({
       success: true,
@@ -809,6 +812,7 @@ router.patch('/:idOrSlug/status', verifyBlogAdmin, async (req, res) => {
     if (!blog) {
       return res.status(404).json({ success: false, message: 'Blog post not found.' });
     }
+    req.app.locals.invalidateSitemap?.();
 
     return res.status(200).json({
       success: true,
@@ -841,6 +845,7 @@ router.delete('/:idOrSlug', verifyBlogAdmin, async (req, res) => {
     if (!blog) {
       return res.status(404).json({ success: false, message: 'Blog post not found.' });
     }
+    req.app.locals.invalidateSitemap?.();
 
     return res.status(200).json({
       success: true,

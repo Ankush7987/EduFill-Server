@@ -49,7 +49,7 @@ const normalizeCategory = (category) => {
 
 // 🔥 AUTO GENERATE GOOGLE COMPLIANT SCHEMA.ORG JSON-LD STRUCTURED DATA
 const generateGoogleSchema = (payload) => {
-  const domain = process.env.FRONTEND_URL || 'https://edufill.in';
+  const domain = (process.env.SITE_URL || process.env.FRONTEND_URL || 'https://edufills.com').replace(/\/$/, '');
   return {
     "@context": "https://schema.org",
     "@type": "EducationEvent",
@@ -65,7 +65,7 @@ const generateGoogleSchema = (payload) => {
       "@type": "Offer",
       "price": "0", // Default to free info, alter if numerical pricing available
       "priceCurrency": "INR",
-      "url": `${domain}/exams/${payload.slug}`
+      "url": `${domain}/exam/${payload.slug}`
     },
     "startDate": payload.startDate || payload.postDate || new Date(),
     "endDate": payload.lastDate || new Date(Date.now() + 30 * 24 * 60 * 60 * 1000)
@@ -81,7 +81,7 @@ const buildPayload = (body = {}) => {
   const optimizedSeoTitle = sanitizeText(body.seoTitle || `${title} Recruitment 2026 | Apply Online`, 60);
   const optimizedMetaDesc = sanitizeText(body.metaDescription || rawShortInfo || `${title} notification details, eligibility, criteria, and direct link to apply online.`, 160);
 
-  const domain = process.env.FRONTEND_URL || 'https://edufill.in';
+  const domain = (process.env.SITE_URL || process.env.FRONTEND_URL || 'https://edufills.com').replace(/\/$/, '');
 
   const basePayload = {
     title,
@@ -113,8 +113,8 @@ const buildPayload = (body = {}) => {
     metaDescription: optimizedMetaDesc,
     keywords: sanitizeText(body.keywords || `${title}, recruitment, online form, exam date`, 800),
     slug,
-    ogImage: cleanUrl(body.ogImage) || `${domain}/default-og-image.jpg`,
-    canonicalUrl: cleanUrl(body.canonicalUrl) || `${domain}/exams/${slug}`,
+    ogImage: cleanUrl(body.ogImage) || `${domain}/seo-banner.jpg`,
+    canonicalUrl: cleanUrl(body.canonicalUrl) || `${domain}/exam/${slug}`,
     robots: body.robots === 'noindex, nofollow' ? 'noindex, nofollow' : 'index, follow',
     status: body.status === 'Expired' ? 'Expired' : 'Active',
   };
@@ -184,6 +184,7 @@ const findExamByIdOrSlug = async (idOrSlug, options = {}) => {
 // 🔥 100% SEO EXCLUSION: LIVE SITEMAP SYNC FEED FOR GOOGLE CRAWLER
 router.get('/seo-sitemap-feed', async (req, res) => {
   try {
+    const domain = (process.env.SITE_URL || process.env.FRONTEND_URL || 'https://edufills.com').replace(/\/$/, '');
     const activeExams = await Exam.find({ status: 'Active' })
       .select('slug updatedAt canonicalUrl robots')
       .sort({ updatedAt: -1 })
@@ -193,7 +194,7 @@ router.get('/seo-sitemap-feed', async (req, res) => {
       success: true,
       count: activeExams.length,
       urls: activeExams.map(e => ({
-        loc: e.canonicalUrl || `https://edufill.in/exams/${e.slug}`,
+        loc: `${domain}/exam/${e.slug}`,
         lastmod: e.updatedAt,
         changefreq: 'daily',
         priority: 0.9,
@@ -244,6 +245,7 @@ router.post('/', verifyAdmin, async (req, res) => {
 
     payload.slug = await getUniqueSlug(payload.slug || slugify(payload.title));
     const exam = await Exam.create(payload);
+    req.app.locals.invalidateSitemap?.();
 
     return res.status(201).json({ success: true, message: 'Exam created successfully.', exam, data: exam });
   } catch (error) {
@@ -274,6 +276,7 @@ router.put('/:idOrSlug', verifyAdmin, async (req, res) => {
 
     payload.slug = await getUniqueSlug(payload.slug || slugify(payload.title), current._id);
     const exam = await Exam.findByIdAndUpdate(current._id, payload, { new: true, runValidators: true });
+    req.app.locals.invalidateSitemap?.();
 
     return res.status(200).json({ success: true, message: 'Exam updated successfully.', exam, data: exam });
   } catch (error) {
@@ -287,6 +290,7 @@ router.delete('/:idOrSlug', verifyAdmin, async (req, res) => {
     if (!current) return res.status(404).json({ success: false, message: 'Exam not found.' });
 
     await Exam.findByIdAndDelete(current._id);
+    req.app.locals.invalidateSitemap?.();
     return res.status(200).json({ success: true, message: 'Exam deleted successfully.' });
   } catch (error) {
     return res.status(500).json({ success: false, message: 'Failed to delete exam.' });

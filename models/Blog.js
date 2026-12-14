@@ -9,30 +9,42 @@ const blogSchema = new mongoose.Schema({
   
   // Image SEO
   coverImage: { type: String, default: 'https://edufills.com/default-blog.jpg' },
-  coverImageAlt: { type: String, default: 'EduFill Blog Post' }, // NEW: Critical for Google Images
+  coverImageAlt: { type: String, default: 'EduFill Blog Post' },
+  ogImage: { type: String, default: '' },
 
   // Categorization
-  category: { type: String, default: 'Updates', index: true }, // Added index for faster category filtering
-  tags: [{ type: String }], // NEW: Better than a single string for internal linking algorithms
-  
-  // Advanced SEO Meta Fields
-  metaTitle: { type: String, maxLength: 60 }, // NEW: Exact SEO Title (Defaults to title if empty)
-  metaDescription: { type: String, maxLength: 160 }, // NEW: Exact SEO Description (Defaults to excerpt)
-  canonicalUrl: { type: String }, // NEW: Prevents duplicate content penalties if cross-posted
-  
-  // E-E-A-T Author Schema Fields
-  author: { 
-    name: { type: String, default: 'EduFill Experts' },
-    url: { type: String } // NEW: Link to author's LinkedIn or internal profile
-  },
+  category: { type: String, default: 'Updates', index: true },
+  tags: [{ type: String }],
+  seoKeywords: [{ type: String }],
 
-  // Readability Signal
-  readingTime: { type: Number, default: 5 }, // NEW: Helps UI display "5 min read", reducing bounce rates
+  // Advanced SEO Meta Fields
+  metaTitle: { type: String, maxLength: 60 },
+  metaDescription: { type: String, maxLength: 160 },
+  canonicalUrl: { type: String },
+  noIndex: { type: Boolean, default: false },
+
+  // E-E-A-T Author Schema Fields (supports string or { name, url } legacy docs)
+  author: { type: mongoose.Schema.Types.Mixed, default: 'EduFill Experts' },
+  authorBio: { type: String, default: '' },
+  authorUrl: { type: String, default: '' },
+
+  // Structured FAQ for rich snippets
+  faqItems: [
+    {
+      question: { type: String },
+      answer: { type: String },
+    },
+  ],
+
+  // Readability & Publication Signal
+  readingTime: { type: Number, default: 5 },
+  publishedAt: { type: Date },
 
   status: { type: String, enum: ['Draft', 'Published'], default: 'Published', index: true },
 }, { timestamps: true });
 
-// Compound index for fast querying of published blogs by category
+// Compound & text indexes for fast querying and search
 blogSchema.index({ status: 1, category: 1, createdAt: -1 });
+blogSchema.index({ title: 'text', excerpt: 'text', category: 'text', tags: 'text', seoKeywords: 'text' });
 
 module.exports = mongoose.model('Blog', blogSchema);

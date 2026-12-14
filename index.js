@@ -17,6 +17,7 @@ const { Server }  = require('socket.io');
 require('dotenv').config();
 
 const Blog        = require('./models/Blog');
+const Exam        = require('./models/Exam');
 const LiveChat    = require('./models/LiveChat');
 const LiveRequest = require('./models/LiveRequest');
 const LiveAgent   = require('./models/LiveAgent');
@@ -136,14 +137,27 @@ const buildSocketMessage = (data = {}) => ({
 // ─────────────────────────────────────────────
 // SEO — SITEMAP HELPER
 // ─────────────────────────────────────────────
-const buildSitemapXml = (blogs) => {
+const slugifySitemap = (value = '') =>
+  String(value || '')
+    .toLowerCase()
+    .trim()
+    .replace(/&/g, 'and')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/(^-|-$)+/g, '');
+
+const buildSitemapXml = ({ blogs = [], exams = [], mockTests = [] }) => {
   const today = new Date().toISOString().split('T')[0];
 
   const staticUrls = [
     { loc: '/',                     priority: '1.0',  changefreq: 'daily'   },
+    { loc: '/exams',                priority: '0.95', changefreq: 'daily'   },
+    { loc: '/blogs',                priority: '0.95', changefreq: 'daily'   },
     { loc: '/college-predictor',    priority: '0.9',  changefreq: 'daily'   },
     { loc: '/mock-test',            priority: '0.9',  changefreq: 'daily'   },
-    { loc: '/campus-drive',         priority: '0.9',  changefreq: 'weekly'  },
+    { loc: '/offline-camp',         priority: '0.9',  changefreq: 'weekly'  },
+    { loc: '/book-slot',            priority: '0.9',  changefreq: 'weekly'  },
+    { loc: '/live-connect',         priority: '0.9',  changefreq: 'weekly'  },
+    { loc: '/campus-drive',         priority: '0.85', changefreq: 'weekly'  },
     { loc: '/apply/neet',           priority: '0.9',  changefreq: 'weekly'  },
     { loc: '/apply/jee',            priority: '0.9',  changefreq: 'weekly'  },
     { loc: '/apply/cuet',           priority: '0.9',  changefreq: 'weekly'  },
@@ -153,13 +167,14 @@ const buildSitemapXml = (blogs) => {
     { loc: '/tools/resizer',        priority: '0.85', changefreq: 'weekly'  },
     { loc: '/tools/pdf-maker',      priority: '0.85', changefreq: 'weekly'  },
     { loc: '/tools/pdf-compressor', priority: '0.85', changefreq: 'weekly'  },
-    { loc: '/blogs',                priority: '0.9',  changefreq: 'daily'   },
-    { loc: '/exams',                priority: '0.9',  changefreq: 'daily'   },
+    { loc: '/vault',                priority: '0.8',  changefreq: 'weekly'  },
     { loc: '/about',                priority: '0.8',  changefreq: 'monthly' },
     { loc: '/contact',              priority: '0.8',  changefreq: 'monthly' },
+    { loc: '/feedback',             priority: '0.6',  changefreq: 'monthly' },
     { loc: '/privacy-policy',       priority: '0.5',  changefreq: 'yearly'  },
     { loc: '/terms-and-conditions', priority: '0.5',  changefreq: 'yearly'  },
     { loc: '/refund-policy',        priority: '0.5',  changefreq: 'yearly'  },
+    { loc: '/disclaimer',           priority: '0.5',  changefreq: 'yearly'  },
   ];
 
   const staticPart = staticUrls.map((link) => [
@@ -172,15 +187,55 @@ const buildSitemapXml = (blogs) => {
   ].join('\n')).join('\n');
 
   const blogPart = blogs
-    .filter((b) => b.slug)
-    .map((b) => [
-      '  <url>',
-      `    <loc>${escapeXml(`${SITE_URL}/blog/${b.slug}`)}</loc>`,
-      `    <lastmod>${safeDate(b.updatedAt)}</lastmod>`,
-      '    <changefreq>weekly</changefreq>',
-      '    <priority>0.8</priority>',
-      '  </url>',
-    ].join('\n')).join('\n');
+    .filter((b) => b.slug && b.noIndex !== true)
+    .map((b) => {
+      const hasCover = b.coverImage && /^https?:\/\//i.test(b.coverImage);
+      return [
+        '  <url>',
+        `    <loc>${escapeXml(`${SITE_URL}/blog/${b.slug}`)}</loc>`,
+        `    <lastmod>${safeDate(b.updatedAt || b.publishedAt)}</lastmod>`,
+        '    <changefreq>weekly</changefreq>',
+        '    <priority>0.85</priority>',
+        ...(hasCover
+          ? [
+              '    <image:image>',
+              `      <image:loc>${escapeXml(b.coverImage)}</image:loc>`,
+              ...(b.title ? [`      <image:title>${escapeXml(b.title)}</image:title>`] : []),
+              '    </image:image>',
+            ]
+          : []),
+        '  </url>',
+      ].join('\n');
+    }).join('\n');
+
+  const examPart = exams
+    .filter((e) => !String(e.robots || '').toLowerCase().includes('noindex'))
+    .map((e) => {
+      const slug = e.slug || slugifySitemap(e.seoTitle || e.title) || String(e._id || '');
+      if (!slug) return '';
+      return [
+        '  <url>',
+        `    <loc>${escapeXml(`${SITE_URL}/exam/${slug}`)}</loc>`,
+        `    <lastmod>${safeDate(e.updatedAt || e.postDate)}</lastmod>`,
+        '    <changefreq>daily</changefreq>',
+        '    <priority>0.9</priority>',
+        '  </url>',
+      ].join('\n');
+    }).filter(Boolean).join('\n');
+
+  const mockTestPart = mockTests
+    .map((m) => {
+      const slug = slugifySitemap(m.slug || m.title);
+      if (!slug) return '';
+      return [
+        '  <url>',
+        `    <loc>${escapeXml(`${SITE_URL}/mock-test/${slug}`)}</loc>`,
+        `    <lastmod>${safeDate(m.updatedAt || m.createdAt)}</lastmod>`,
+        '    <changefreq>weekly</changefreq>',
+        '    <priority>0.85</priority>',
+        '  </url>',
+      ].join('\n');
+    }).filter(Boolean).join('\n');
 
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
@@ -188,7 +243,9 @@ const buildSitemapXml = (blogs) => {
     '        xmlns:news="http://www.google.com/schemas/sitemap-news/0.9"',
     '        xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">',
     staticPart,
+    examPart,
     blogPart,
+    mockTestPart,
     '</urlset>',
   ].filter(Boolean).join('\n');
 };
@@ -431,6 +488,7 @@ const io = new Server(server, {
 setLiveIO(io);
 app.set('io', io);
 app.locals.io = io;
+app.locals.invalidateSitemap = () => sitemapCache.del('sitemap');
 
 // Auth middleware registered BEFORE connection handler
 io.use(async (socket, next) => {
@@ -823,18 +881,48 @@ app.use('/api/remove-bg',     lazyRoute('./routes/bgRemoveRoutes'));
 // ── Sitemap ───────────────────────────────────────────────────────────────────
 app.get('/sitemap.xml', async (req, res) => {
   res.setHeader('Content-Type',  'application/xml; charset=utf-8');
-  res.setHeader('Cache-Control', 'public, max-age=3600');
+  res.setHeader('Cache-Control', 'public, max-age=3600, stale-while-revalidate=86400');
+  res.setHeader('X-Robots-Tag',  'noindex');
 
   const CACHE_KEY = 'sitemap';
   const cached    = sitemapCache.get(CACHE_KEY);
   if (cached) return res.status(200).send(cached);
 
   try {
-    const blogs = await Blog.find({ status: 'Published' })
-      .select('slug updatedAt')
-      .lean();
+    const dbFirestore = app.locals.firestore;
 
-    const xml = buildSitemapXml(blogs);
+    const [blogsRes, examsRes, mockTestsRes] = await Promise.allSettled([
+      Blog.find({ status: 'Published', noIndex: { $ne: true } })
+        .select('slug title coverImage updatedAt publishedAt noIndex')
+        .sort({ updatedAt: -1 })
+        .lean(),
+      Exam.find({ status: { $ne: 'Expired' } })
+        .select('slug title seoTitle updatedAt postDate robots')
+        .sort({ updatedAt: -1 })
+        .lean(),
+      dbFirestore
+        ? dbFirestore.collection('MockTests').where('status', '==', 'active').get()
+        : Promise.resolve(null),
+    ]);
+
+    const blogs = blogsRes.status === 'fulfilled' ? blogsRes.value : [];
+    const exams = examsRes.status === 'fulfilled' ? examsRes.value : [];
+    const mockTests = [];
+
+    if (mockTestsRes.status === 'fulfilled' && mockTestsRes.value) {
+      mockTestsRes.value.forEach((docSnap) => {
+        const data = docSnap.data() || {};
+        if (data.title || data.slug) {
+          mockTests.push({
+            slug: data.slug || '',
+            title: data.title || '',
+            updatedAt: data.updatedAt?.toDate?.() || data.createdAt?.toDate?.() || null,
+          });
+        }
+      });
+    }
+
+    const xml = buildSitemapXml({ blogs, exams, mockTests });
     sitemapCache.set(CACHE_KEY, xml);
     res.status(200).send(xml);
   } catch (err) {
@@ -855,9 +943,12 @@ app.get('/robots.txt', (req, res) => {
       'Allow: /',
       '',
       '# Block admin/private paths',
-      'Disallow: /api/',
+      'Disallow: /admin',
       'Disallow: /admin/',
-      'Disallow: /dashboard/',
+      'Disallow: /agent',
+      'Disallow: /admin-secret-panel',
+      'Disallow: /api/',
+      'Disallow: /forms/',
       '',
       `Sitemap: ${SITE_URL}/sitemap.xml`,
     ].join('\n')
