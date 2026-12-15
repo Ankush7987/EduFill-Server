@@ -271,7 +271,6 @@ router.post(['/chat/:roomId/message', '/chat/:roomId/messages', '/request/:reque
       },
       {
         upsert: true,
-        new: true,
         runValidators: true,
         returnDocument: 'after',
       }
@@ -645,7 +644,7 @@ router.patch('/admin/request/:id', verifyAdminAccess, async (req, res) => {
     const updated = await LiveRequest.findByIdAndUpdate(
       existing._id,
       { $set: updates },
-      { new: true, runValidators: true }
+      { returnDocument: 'after', runValidators: true }
     );
 
     return ok(res, { request: updated });

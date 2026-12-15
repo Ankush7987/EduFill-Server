@@ -423,7 +423,7 @@ router.post('/activity/ping', async (req, res) => {
         $setOnInsert: { userId, dateKey, firstSeenAt: now },
         $set: { lastSeenAt: now, platform },
       },
-      { upsert: true, new: true }
+      { upsert: true, returnDocument: 'after' }
     );
 
     const days = await UserActivityDay.find({ userId }).select('dateKey').lean();

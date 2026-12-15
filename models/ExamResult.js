@@ -18,7 +18,7 @@ const officialLinkSchema = new mongoose.Schema(
 const examResultSchema = new mongoose.Schema(
   {
     title: { type: String, required: true, trim: true, maxlength: 220 },
-    slug: { type: String, required: true, unique: true, index: true, trim: true, lowercase: true },
+    slug: { type: String, required: true, unique: true, trim: true, lowercase: true },
     board: { type: String, required: true, trim: true, maxlength: 140 },
     category: { type: String, enum: RESULT_CATEGORIES, required: true, index: true },
     status: { type: String, enum: RESULT_STATUSES, default: 'Expected', index: true },

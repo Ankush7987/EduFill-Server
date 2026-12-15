@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const LiveRequest = require('../models/LiveRequest');
 const { routeRequestToNextAgent, STATUS } = require('../services/liveDispatcher');
 
@@ -9,6 +10,7 @@ function startLiveOfferTimeoutJob() {
   const interval = Number(process.env.LIVE_TIMEOUT_SWEEP_MS || 1500);
 
   timer = setInterval(async () => {
+    if (mongoose.connection.readyState !== 1) return;
     try {
       const expired = await LiveRequest.find({
         status: STATUS.OFFERED,

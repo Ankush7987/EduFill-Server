@@ -279,7 +279,7 @@ exports.addCollege = async (req, res) => {
 exports.editCollege = async (req, res) => {
     try {
         const { id } = req.params;
-        const updatedCollege = await College.findByIdAndUpdate(id, req.body, { new: true });
+        const updatedCollege = await College.findByIdAndUpdate(id, req.body, { returnDocument: 'after' });
         await refreshCache();
         
         res.status(200).json({ message: "College updated successfully!", college: updatedCollege });

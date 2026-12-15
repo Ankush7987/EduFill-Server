@@ -710,7 +710,7 @@ router.put('/:idOrSlug', verifyBlogAdmin, async (req, res) => {
     const blog = await Blog.findOneAndUpdate(
       findBlogQuery(req.params.idOrSlug),
       payload,
-      { new: true, runValidators: true }
+      { returnDocument: 'after', runValidators: true }
     );
 
     if (!blog) {
@@ -765,7 +765,7 @@ router.patch('/:idOrSlug', verifyBlogAdmin, async (req, res) => {
     const blog = await Blog.findOneAndUpdate(
       findBlogQuery(req.params.idOrSlug),
       allowed,
-      { new: true, runValidators: true }
+      { returnDocument: 'after', runValidators: true }
     );
 
     if (!blog) {
@@ -806,7 +806,7 @@ router.patch('/:idOrSlug/status', verifyBlogAdmin, async (req, res) => {
     const blog = await Blog.findOneAndUpdate(
       findBlogQuery(req.params.idOrSlug),
       { status },
-      { new: true, runValidators: true }
+      { returnDocument: 'after', runValidators: true }
     );
 
     if (!blog) {

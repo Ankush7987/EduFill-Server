@@ -307,7 +307,7 @@ router.put('/:idOrSlug', verifyAdmin, async (req, res) => {
     if (validationError) return res.status(400).json({ success: false, message: validationError });
 
     payload.slug = await getUniqueSlug(payload.slug || slugify(payload.title), current._id);
-    const exam = await Exam.findByIdAndUpdate(current._id, payload, { new: true, runValidators: true });
+    const exam = await Exam.findByIdAndUpdate(current._id, payload, { returnDocument: 'after', runValidators: true });
     req.app.locals.invalidateSitemap?.();
 
     return res.status(200).json({ success: true, message: 'Exam updated successfully.', exam, data: exam });
@@ -342,7 +342,7 @@ router.post('/:examId/save', requireUserAuth, async (req, res) => {
     await SavedExam.findOneAndUpdate(
       { userId, examId },
       { $setOnInsert: { userId, examId } },
-      { upsert: true, new: true }
+      { upsert: true, returnDocument: 'after' }
     );
     const savedExamsCount = await SavedExam.countDocuments({ userId });
     return res.status(200).json({ success: true, isSaved: true, savedExamsCount });

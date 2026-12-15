@@ -310,20 +310,46 @@ const initFirebase = async () => {
 // ─────────────────────────────────────────────
 mongoose.set('strictQuery', false);
 
+let isConnectingMongo = false;
+let mongoRetryTimer = null;
+let isShuttingDown = false;
+
+const scheduleMongoReconnect = (delayMs = 5000) => {
+  if (isShuttingDown || mongoRetryTimer || isConnectingMongo) return;
+  if (mongoose.connection.readyState === 1 || mongoose.connection.readyState === 2) return;
+
+  mongoRetryTimer = setTimeout(() => {
+    mongoRetryTimer = null;
+    connectMongoDB().catch((e) => console.error('MongoDB retry failed:', e.message));
+  }, delayMs);
+  mongoRetryTimer.unref?.();
+};
+
 const connectMongoDB = async () => {
-  const mongoUri = process.env.MONGO_URI;
+  const mongoUri = String(process.env.MONGO_URI || '').trim();
   if (!mongoUri) {
     console.error('MONGO_URI is missing.');
     return;
   }
 
+  if (isConnectingMongo || mongoose.connection.readyState === 1 || mongoose.connection.readyState === 2) {
+    return;
+  }
+
+  if (mongoRetryTimer) {
+    clearTimeout(mongoRetryTimer);
+    mongoRetryTimer = null;
+  }
+
+  isConnectingMongo = true;
+
   const options = {
-    serverSelectionTimeoutMS: 15000,
+    serverSelectionTimeoutMS: 20000,
     socketTimeoutMS:          45000,
-    connectTimeoutMS:         10000,
-    maxPoolSize:              20,
-    minPoolSize:              5,
-    maxIdleTimeMS:            60000,
+    connectTimeoutMS:         15000,
+    maxPoolSize:              15,
+    minPoolSize:              1,
+    maxIdleTimeMS:            300000,
     heartbeatFrequencyMS:     10000,
     retryWrites:              true,
     retryReads:               true,
@@ -335,14 +361,15 @@ const connectMongoDB = async () => {
     console.log('✅ MongoDB Atlas connected successfully');
   } catch (error) {
     console.error('❌ MongoDB initial connection error:', error.message);
-    setTimeout(() => {
-      connectMongoDB().catch((e) => console.error('MongoDB retry failed:', e.message));
-    }, 5000);
+    scheduleMongoReconnect(5000);
+  } finally {
+    isConnectingMongo = false;
   }
 };
 
 mongoose.connection.on('disconnected', () => {
-  console.warn('⚠️ MongoDB disconnected! App will keep running, Mongoose will try to reconnect...');
+  console.warn('⚠️ MongoDB disconnected! Scheduling reconnect...');
+  scheduleMongoReconnect(5000);
 });
 
 mongoose.connection.on('reconnected', () => {
@@ -591,7 +618,7 @@ const saveSocketMessage = async (roomId, rawMessage, roomMeta = {}) => {
   await LiveChat.findOneAndUpdate(
     { roomId: cleanRoomId },
     update,
-    { upsert: true, new: true, runValidators: true, returnDocument: 'after' }
+    { upsert: true, runValidators: true, returnDocument: 'after' }
   );
 
   return message;
@@ -707,7 +734,7 @@ io.on('connection', (socket) => {
             messages:          [],
           },
         },
-        { upsert: true, new: true, runValidators: true, returnDocument: 'after' }
+        { upsert: true, runValidators: true, returnDocument: 'after' }
       ).lean();
 
       const messages = chatRoom?.messages || [];
@@ -1040,6 +1067,11 @@ startServer();
 // GRACEFUL SHUTDOWN
 // ─────────────────────────────────────────────
 const gracefulShutdown = async (signal) => {
+  isShuttingDown = true;
+  if (mongoRetryTimer) {
+    clearTimeout(mongoRetryTimer);
+    mongoRetryTimer = null;
+  }
   console.log(`${signal} received — shutting down EduFill backend...`);
   server.close(async () => {
     try {

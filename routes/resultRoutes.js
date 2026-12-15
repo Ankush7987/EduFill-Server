@@ -311,7 +311,7 @@ publicRouter.post('/:resultId/save', requireUserAuth, async (req, res) => {
         : {}),
     };
 
-    await SavedResult.findOneAndUpdate({ userId, resultId }, update, { upsert: true, new: true });
+    await SavedResult.findOneAndUpdate({ userId, resultId }, update, { upsert: true, returnDocument: 'after' });
     const savedResultsCount = await SavedResult.countDocuments({ userId });
 
     return res.status(200).json({ success: true, isSaved: true, savedResultsCount });
@@ -511,7 +511,7 @@ adminRouter.put('/:id', async (req, res) => {
       payload.lastStatusChangedAt = new Date();
     }
 
-    const updated = await ExamResult.findByIdAndUpdate(existing._id, payload, { new: true, runValidators: true });
+    const updated = await ExamResult.findByIdAndUpdate(existing._id, payload, { returnDocument: 'after', runValidators: true });
     invalidateResultsCache();
 
     return res.status(200).json({ success: true, message: 'Exam result updated.', result: updated });
@@ -598,7 +598,7 @@ adminRouter.patch('/:id/status', async (req, res) => {
     const updated = await ExamResult.findByIdAndUpdate(
       existing._id,
       { $set: updates },
-      { new: true, runValidators: true }
+      { returnDocument: 'after', runValidators: true }
     );
     invalidateResultsCache();
 
@@ -665,7 +665,7 @@ adminRouter.delete('/:id', async (req, res) => {
     const archived = await ExamResult.findByIdAndUpdate(
       req.params.id,
       { $set: { isArchived: true, isPublished: false, isPinned: false } },
-      { new: true }
+      { returnDocument: 'after' }
     );
     if (!archived) return res.status(404).json({ success: false, message: 'Exam result not found.' });
     invalidateResultsCache();
