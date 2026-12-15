@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const multer = require('multer');
 const path = require('path');
-const { firebaseAuth, requireAdmin } = require('../middleware/firebaseAuth');
+const { verifyAdminAccess } = require('../middleware/adminAuth');
 
 const MAX_PDF_UPLOAD_BYTES = Number(process.env.MAX_PDF_UPLOAD_BYTES || 10 * 1024 * 1024);
 const upload = multer({
@@ -27,7 +27,7 @@ router.post('/dropdown', getDropdownOptions);
 
 // College data is public to read through the predictor, but every management
 // operation is server-side-admin-only. A hidden frontend route is not security.
-router.use(firebaseAuth, requireAdmin);
+router.use(verifyAdminAccess);
 router.post('/upload-pdf', upload.single('pdf'), uploadAndParsePDF);
 router.get('/admin-search', getAdminData);
 router.post('/clear-cache', clearCache);

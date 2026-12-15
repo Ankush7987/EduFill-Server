@@ -15,8 +15,10 @@ const refreshCache = async () => {
         const allData = await College.find({}).lean(); // .lean() makes query 10x faster
         cachedColleges = allData.map(doc => ({ id: doc._id.toString(), ...doc }));
         console.log(`Cache Ready! Total Colleges Loaded: ${cachedColleges.length}`);
+        return true;
     } catch (error) {
         console.error("Cache Refresh Failed:", error);
+        return false;
     }
 };
 
@@ -164,6 +166,12 @@ exports.uploadAndParsePDF = async (req, res) => {
 exports.getAdminData = async (req, res) => {
     try {
         if (!cachedColleges) await refreshCache();
+        if (!cachedColleges) {
+            return res.status(503).json({
+                success: false,
+                error: "MongoDB connection is not ready yet. Please retry in a few seconds.",
+            });
+        }
 
         const { search, filter, state, district, exam } = req.query;
         let results = cachedColleges;
