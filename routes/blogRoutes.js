@@ -1,5 +1,5 @@
 /**
- * blogRoutes.js — EduFill Blog API Routes
+ * blogRoutes.js — Edufills Blog API Routes
  *
  * Routes:
  *   GET    /api/blogs/sitemap.xml          — XML sitemap (public, cached)
@@ -188,7 +188,7 @@ const buildPayload = (body = {}) => {
     category:        sanitizeString(body.category,        MAX_CATEGORY_LENGTH) || 'Exam Updates',
     tags:            normalizeStringArray(body.tags,      60),
     seoKeywords:     normalizeStringArray(body.seoKeywords, 80),
-    author:          sanitizeString(body.author,          MAX_AUTHOR_LENGTH)   || 'EduFill Experts',
+    author:          sanitizeString(body.author,          MAX_AUTHOR_LENGTH)   || 'Edufills Experts',
     authorBio:       sanitizeString(body.authorBio,       MAX_AUTHOR_BIO_LENGTH),
     authorUrl:       sanitizeUrl(body.authorUrl,          MAX_AUTHOR_URL_LENGTH),
     faqItems:        normalizeFaqItems(body.faqItems),
@@ -246,7 +246,7 @@ const buildPatchPayload = (body = {}) => {
     allowed.seoKeywords = normalizeStringArray(body.seoKeywords, 80);
 
   if (body.author !== undefined)
-    allowed.author = sanitizeString(body.author, MAX_AUTHOR_LENGTH) || 'EduFill Experts';
+    allowed.author = sanitizeString(body.author, MAX_AUTHOR_LENGTH) || 'Edufills Experts';
 
   if (body.authorBio !== undefined)
     allowed.authorBio = sanitizeString(body.authorBio, MAX_AUTHOR_BIO_LENGTH);

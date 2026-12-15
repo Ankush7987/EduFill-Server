@@ -18,6 +18,7 @@ require('dotenv').config();
 
 const Blog        = require('./models/Blog');
 const Exam        = require('./models/Exam');
+const ExamResult  = require('./models/ExamResult');
 const LiveChat    = require('./models/LiveChat');
 const LiveRequest = require('./models/LiveRequest');
 const LiveAgent   = require('./models/LiveAgent');
@@ -145,7 +146,7 @@ const slugifySitemap = (value = '') =>
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/(^-|-$)+/g, '');
 
-const buildSitemapXml = ({ blogs = [], exams = [], mockTests = [] }) => {
+const buildSitemapXml = ({ blogs = [], exams = [], results = [], mockTests = [] }) => {
   const today = new Date().toISOString().split('T')[0];
 
   const staticUrls = [
@@ -224,6 +225,17 @@ const buildSitemapXml = ({ blogs = [], exams = [], mockTests = [] }) => {
       ].join('\n');
     }).filter(Boolean).join('\n');
 
+  const resultPart = results
+    .filter((r) => r.slug && r.isPublished && !r.isArchived)
+    .map((r) => [
+      '  <url>',
+      `    <loc>${escapeXml(`${SITE_URL}/results/${r.slug}`)}</loc>`,
+      `    <lastmod>${safeDate(r.updatedAt || r.resultDate)}</lastmod>`,
+      '    <changefreq>daily</changefreq>',
+      '    <priority>0.9</priority>',
+      '  </url>',
+    ].join('\n')).join('\n');
+
   const mockTestPart = mockTests
     .map((m) => {
       const slug = slugifySitemap(m.slug || m.title);
@@ -245,6 +257,7 @@ const buildSitemapXml = ({ blogs = [], exams = [], mockTests = [] }) => {
     '        xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">',
     staticPart,
     examPart,
+    resultPart,
     blogPart,
     mockTestPart,
     '</urlset>',
@@ -427,7 +440,7 @@ const corsOptions = {
   origin(origin, cb) {
     if (isAllowedOrigin(origin)) return cb(null, true);
     if (!IS_PROD) console.warn('CORS blocked origin:', origin);
-    const err = new Error('Blocked by EduFill CORS policy');
+    const err = new Error('Blocked by Edufills CORS policy');
     err.status = 403;
     return cb(err);
   },
@@ -687,7 +700,7 @@ const authorizeSocketRoom = async (socket, roomId) => {
       roomId: cleanRoomId,
       role: 'agent',
       senderId: String(agent._id),
-      senderName: sanitizeString(agent.name || 'EduFill Agent', 80),
+      senderName: sanitizeString(agent.name || 'Edufills Agent', 80),
     };
   }
 
@@ -873,7 +886,7 @@ const lazyRoute = (routePath) => {
 // ─────────────────────────────────────────────
 app.get('/', (req, res) => {
   res.setHeader('Cache-Control', 'no-cache');
-  res.status(200).send('EduFill Backend is Secure, Live & Optimized!');
+  res.status(200).send('Edufills Backend is Secure, Live & Optimized!');
 });
 
 app.get('/health', (req, res) => {
@@ -922,13 +935,17 @@ app.get('/sitemap.xml', async (req, res) => {
   try {
     const dbFirestore = app.locals.firestore;
 
-    const [blogsRes, examsRes, mockTestsRes] = await Promise.allSettled([
+    const [blogsRes, examsRes, resultsRes, mockTestsRes] = await Promise.allSettled([
       Blog.find({ status: 'Published', noIndex: { $ne: true } })
         .select('slug title coverImage updatedAt publishedAt noIndex')
         .sort({ updatedAt: -1 })
         .lean(),
-      Exam.find({ status: { $ne: 'Expired' } })
+      Exam.find({ status: { $ne: 'Expired' }, isPublished: { $ne: false } })
         .select('slug title seoTitle updatedAt postDate robots')
+        .sort({ updatedAt: -1 })
+        .lean(),
+      ExamResult.find({ isPublished: true, isArchived: { $ne: true } })
+        .select('slug updatedAt resultDate isPublished isArchived')
         .sort({ updatedAt: -1 })
         .lean(),
       dbFirestore
@@ -938,6 +955,7 @@ app.get('/sitemap.xml', async (req, res) => {
 
     const blogs = blogsRes.status === 'fulfilled' ? blogsRes.value : [];
     const exams = examsRes.status === 'fulfilled' ? examsRes.value : [];
+    const results = resultsRes.status === 'fulfilled' ? resultsRes.value : [];
     const mockTests = [];
 
     if (mockTestsRes.status === 'fulfilled' && mockTestsRes.value) {
@@ -953,7 +971,7 @@ app.get('/sitemap.xml', async (req, res) => {
       });
     }
 
-    const xml = buildSitemapXml({ blogs, exams, mockTests });
+    const xml = buildSitemapXml({ blogs, exams, results, mockTests });
     sitemapCache.set(CACHE_KEY, xml);
     res.status(200).send(xml);
   } catch (err) {
@@ -1072,7 +1090,7 @@ const gracefulShutdown = async (signal) => {
     clearTimeout(mongoRetryTimer);
     mongoRetryTimer = null;
   }
-  console.log(`${signal} received — shutting down EduFill backend...`);
+  console.log(`${signal} received — shutting down Edufills backend...`);
   server.close(async () => {
     try {
       await mongoose.connection.close(false);

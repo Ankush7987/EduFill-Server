@@ -39,7 +39,7 @@ function hasDocs(docs = {}) {
   return Object.values(docs || {}).some(Boolean);
 }
 
-router.get('/health', (req, res) => ok(res, { message: 'EduFill Live API is working', time: new Date().toISOString() }));
+router.get('/health', (req, res) => ok(res, { message: 'Edufills Live API is working', time: new Date().toISOString() }));
 
 const MAX_CHAT_MESSAGE_LENGTH = Number(process.env.MAX_CHAT_MESSAGE_LENGTH || 2000);
 const MAX_CHAT_HISTORY_MESSAGES = Number(process.env.MAX_CHAT_HISTORY_MESSAGES || 200);
@@ -147,7 +147,7 @@ async function authorizeChatAccess(req, res, next) {
     });
     const assignedAgentIds = [request.acceptedAgentId, request.offerAgentId].filter(Boolean).map(String);
     if (agent && agentMatchesIdentity(agent, req.auth) && assignedAgentIds.includes(String(agent._id))) {
-      req.liveChat = { roomId, request, agent, role: 'agent', senderId: String(agent._id), senderName: sanitizeString(agent.name || 'EduFill Agent', 80) };
+      req.liveChat = { roomId, request, agent, role: 'agent', senderId: String(agent._id), senderName: sanitizeString(agent.name || 'Edufills Agent', 80) };
       return next();
     }
 

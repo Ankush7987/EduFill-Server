@@ -114,7 +114,7 @@ async function upsertFirestoreOtherStudent(request, agent, applicationNumber = n
       paymentStatus: 'Due',
       photoDelivered: false,
       confirmationDelivered: false,
-      assignedTo: agent?.name || request.acceptedAgentName || 'EduFill Expert',
+      assignedTo: agent?.name || request.acceptedAgentName || 'Edufills Expert',
       liveRequestId: request.firebaseRequestId,
       backendRequestId: String(request._id),
       userId: request.firebaseUserId || request.userId || null,

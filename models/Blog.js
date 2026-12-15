@@ -9,7 +9,7 @@ const blogSchema = new mongoose.Schema({
   
   // Image SEO
   coverImage: { type: String, default: 'https://edufills.com/default-blog.jpg' },
-  coverImageAlt: { type: String, default: 'EduFill Blog Post' },
+  coverImageAlt: { type: String, default: 'Edufills Blog Post' },
   ogImage: { type: String, default: '' },
 
   // Categorization
@@ -24,7 +24,7 @@ const blogSchema = new mongoose.Schema({
   noIndex: { type: Boolean, default: false },
 
   // E-E-A-T Author Schema Fields (supports string or { name, url } legacy docs)
-  author: { type: mongoose.Schema.Types.Mixed, default: 'EduFill Experts' },
+  author: { type: mongoose.Schema.Types.Mixed, default: 'Edufills Experts' },
   authorBio: { type: String, default: '' },
   authorUrl: { type: String, default: '' },
 
