@@ -1,10 +1,19 @@
-// routes/notificationRoutes.js
 'use strict';
 
 const express = require('express');
-const https = require('https');
 const path = require('path');
 const admin = require('firebase-admin');
+const mongoose = require('mongoose');
+
+const AppNotification = require('../models/AppNotification');
+const UserNotificationRead = require('../models/UserNotificationRead');
+const UserNotificationState = require('../models/UserNotificationState');
+const { requireUserAuth } = require('../middleware/firebaseAuth');
+const {
+  NOTIFICATION_CHANNEL_ID,
+  fetchActivePushTokens,
+  dispatchExpoMessages,
+} = require('../services/expoPushService');
 
 const router = express.Router();
 
@@ -15,28 +24,15 @@ try {
   isAdminHelper = null;
 }
 
-const EXPO_PUSH_URL = 'https://exp.host/--/api/v2/push/send';
-const NOTIFICATION_CHANNEL_ID = 'edufill_alerts_v1';
-
 const ADMIN_EMAILS = [
   'admin@edufill.com',
   'officialankush84ya@gmail.com',
   'ankushchaurasiya8@gmail.com',
 ];
 
-const isValidExpoToken = (token) =>
-  typeof token === 'string' &&
-  /^(ExponentPushToken|ExpoPushToken)\[[^\]]+\]$/.test(token);
+const isObjectId = (val) => /^[0-9a-fA-F]{24}$/.test(String(val || ''));
 
-const chunkArray = (arr, size = 100) => {
-  const chunks = [];
-  for (let i = 0; i < arr.length; i += size) {
-    chunks.push(arr.slice(i, i + size));
-  }
-  return chunks;
-};
-
-// Safe Firebase Admin init fallback (reuses server.js instance if already connected)
+// Safe Firebase Admin init fallback (reuses index.js instance if already connected)
 function ensureFirebaseAdmin() {
   if (admin.apps.length > 0) return true;
 
@@ -77,54 +73,7 @@ function ensureFirebaseAdmin() {
   return false;
 }
 
-// Works on both Node 18+ (fetch) and older Node versions (native https)
-async function postToExpoPush(messages) {
-  if (typeof globalThis.fetch === 'function') {
-    const response = await globalThis.fetch(EXPO_PUSH_URL, {
-      method: 'POST',
-      headers: {
-        Accept: 'application/json',
-        'Accept-Encoding': 'gzip, deflate',
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(messages),
-    });
-    return response.json();
-  }
-
-  return new Promise((resolve, reject) => {
-    const payload = JSON.stringify(messages);
-    const req = https.request(
-      EXPO_PUSH_URL,
-      {
-        method: 'POST',
-        headers: {
-          Accept: 'application/json',
-          'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(payload),
-        },
-      },
-      (res) => {
-        let raw = '';
-        res.on('data', (chunk) => {
-          raw += chunk;
-        });
-        res.on('end', () => {
-          try {
-            resolve(JSON.parse(raw || '{}'));
-          } catch (err) {
-            reject(new Error(`Invalid Expo Push response: ${raw.slice(0, 200)}`));
-          }
-        });
-      }
-    );
-    req.on('error', reject);
-    req.write(payload);
-    req.end();
-  });
-}
-
-// Middleware: Verify Firebase Admin Login
+// Middleware: Verify Firebase Admin Login (Preserved 100% for Admin Custom Notifications)
 async function verifyFirebaseAdmin(req, res, next) {
   try {
     if (!ensureFirebaseAdmin()) {
@@ -172,7 +121,166 @@ async function verifyFirebaseAdmin(req, res, next) {
   }
 }
 
+function resolveCustomTarget(actionType, actionTarget) {
+  const raw = String(actionTarget || '').trim();
+  if (actionType === 'screen') {
+    if (/exam/i.test(raw)) return { targetScreen: 'ExamDetail', targetId: raw.split('/').pop() || '' };
+    if (/result/i.test(raw)) return { targetScreen: 'ResultDetail', targetId: raw.split('/').pop() || '' };
+  }
+  return { targetScreen: 'Home', targetId: '' };
+}
+
+/**
+ * Loads user-visible notifications (ALL + user-targeted) with eventKey deduplication
+ * so personalized saved-item alerts replace the generic broadcast for the same event.
+ */
+async function getUserNotificationsAndUnread(userId) {
+  const [rawDocs, readDocs, stateDoc] = await Promise.all([
+    AppNotification.find({
+      $or: [
+        { audienceType: 'ALL' },
+        { audienceType: 'USER', targetUserId: userId },
+      ],
+    })
+      .sort({ createdAt: -1 })
+      .limit(300)
+      .lean(),
+    UserNotificationRead.find({ userId }).select('notificationId').lean(),
+    UserNotificationState.findOne({ userId }).select('notificationsClearedBefore').lean(),
+  ]);
+
+  const personalEventKeys = new Set(
+    rawDocs
+      .filter((n) => n.audienceType === 'USER' && n.targetUserId === userId && n.eventKey)
+      .map((n) => n.eventKey)
+  );
+
+  const visibleDocs = rawDocs.filter((n) => {
+    if (n.audienceType === 'ALL' && n.eventKey && personalEventKeys.has(n.eventKey)) {
+      return false;
+    }
+    return true;
+  });
+
+  const readIdSet = new Set(readDocs.map((r) => String(r.notificationId)));
+  const clearedBefore = stateDoc?.notificationsClearedBefore
+    ? new Date(stateDoc.notificationsClearedBefore).getTime()
+    : 0;
+
+  let unreadCount = 0;
+  const items = visibleDocs.map((doc) => {
+    const createdMs = doc.createdAt ? new Date(doc.createdAt).getTime() : 0;
+    const isRead =
+      readIdSet.has(String(doc._id)) ||
+      (clearedBefore > 0 && createdMs <= clearedBefore);
+
+    if (!isRead) unreadCount += 1;
+
+    return {
+      _id: String(doc._id),
+      title: doc.title,
+      body: doc.body,
+      category: doc.category,
+      targetScreen: doc.targetScreen,
+      targetId: doc.targetId || '',
+      actionType: doc.actionType || 'screen',
+      actionTarget: doc.actionTarget || '',
+      audienceType: doc.audienceType,
+      isRead,
+      createdAt: doc.createdAt,
+    };
+  });
+
+  return { items, unreadCount };
+}
+
+// =========================================================
+// MOBILE APP USER NOTIFICATION ENDPOINTS (AUTH REQUIRED)
+// =========================================================
+
+router.get('/', requireUserAuth, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const userId = String(req.user.uid);
+    const page = Math.max(1, Number.parseInt(req.query.page || '1', 10) || 1);
+    const limit = Math.min(50, Math.max(1, Number.parseInt(req.query.limit || '20', 10) || 20));
+
+    const { items, unreadCount } = await getUserNotificationsAndUnread(userId);
+    const total = items.length;
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const paged = items.slice((page - 1) * limit, page * limit);
+
+    return res.status(200).json({
+      success: true,
+      items: paged,
+      page,
+      limit,
+      total,
+      totalPages,
+      hasMore: page < totalPages,
+      unreadCount,
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: 'Failed to load notifications.' });
+  }
+});
+
+router.get('/unread-count', requireUserAuth, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const userId = String(req.user.uid);
+    const { unreadCount } = await getUserNotificationsAndUnread(userId);
+    return res.status(200).json({ success: true, unreadCount });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: 'Failed to load unread count.' });
+  }
+});
+
+router.patch('/read-all', requireUserAuth, async (req, res) => {
+  try {
+    const userId = String(req.user.uid);
+    await UserNotificationState.findOneAndUpdate(
+      { userId },
+      { $set: { notificationsClearedBefore: new Date() } },
+      { upsert: true, returnDocument: 'after' }
+    );
+    return res.status(200).json({ success: true, unreadCount: 0 });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: 'Failed to mark all notifications as read.' });
+  }
+});
+
+router.patch('/:id/read', requireUserAuth, async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!isObjectId(id)) {
+      return res.status(400).json({ success: false, message: 'Invalid notification ID.' });
+    }
+
+    const exists = await AppNotification.findById(id).select('_id').lean();
+    if (!exists) {
+      return res.status(404).json({ success: false, message: 'Notification not found.' });
+    }
+
+    const userId = String(req.user.uid);
+    await UserNotificationRead.findOneAndUpdate(
+      { userId, notificationId: id },
+      { $setOnInsert: { userId, notificationId: id, readAt: new Date() } },
+      { upsert: true, returnDocument: 'after' }
+    );
+
+    const { unreadCount } = await getUserNotificationsAndUnread(userId);
+    return res.status(200).json({ success: true, unreadCount });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: 'Failed to mark notification as read.' });
+  }
+});
+
+// =========================================================
+// ADMIN CUSTOM NOTIFICATION PUSH ROUTE (PRESERVED AS-IS)
 // POST /api/notifications/send
+// =========================================================
+
 router.post('/send', verifyFirebaseAdmin, async (req, res) => {
   try {
     const db = req.app.locals.firestore || admin.firestore();
@@ -190,31 +298,31 @@ router.post('/send', verifyFirebaseAdmin, async (req, res) => {
       return res.status(400).json({ message: 'Title and message body are required.' });
     }
 
-    // 1. Firestore 'push_tokens' se active devices fetch karein
-    const tokenEntries = [];
-
-    if (targetUid === 'all') {
-      const snap = await db.collection('push_tokens').get();
-      snap.forEach((docSnap) => {
-        const data = docSnap.data();
-        if (data?.active !== false && isValidExpoToken(data?.token)) {
-          tokenEntries.push({ uid: docSnap.id, token: data.token });
-        }
-      });
-    } else {
-      const docSnap = await db.collection('push_tokens').doc(targetUid).get();
-      if (docSnap.exists) {
-        const data = docSnap.data();
-        if (data?.active !== false && isValidExpoToken(data?.token)) {
-          tokenEntries.push({ uid: docSnap.id, token: data.token });
-        }
+    // Mirror Admin Custom Notification into MongoDB AppNotification so it appears alongside automated alerts
+    let persistedCustomId = '';
+    if (mongoose.connection.readyState === 1) {
+      try {
+        const mappedTarget = resolveCustomTarget(actionType, actionTarget);
+        const customDoc = await AppNotification.create({
+          title: title.trim().slice(0, 220),
+          body: body.trim().slice(0, 1000),
+          category: 'CUSTOM',
+          targetScreen: mappedTarget.targetScreen,
+          targetId: mappedTarget.targetId,
+          actionType,
+          actionTarget: String(actionTarget || ''),
+          eventKey: notificationId ? `custom_${notificationId}` : `custom_${Date.now()}`,
+          audienceType: targetUid === 'all' ? 'ALL' : 'USER',
+          targetUserId: targetUid === 'all' ? null : String(targetUid),
+        });
+        persistedCustomId = String(customDoc._id);
+      } catch (mirrorErr) {
+        console.warn('Custom notification MongoDB mirror skipped:', mirrorErr.message);
       }
     }
 
-    // Duplicate tokens hatayein
-    const uniqueMap = new Map();
-    tokenEntries.forEach((entry) => uniqueMap.set(entry.token, entry));
-    const targets = Array.from(uniqueMap.values());
+    // 1. Firestore 'push_tokens' se active devices fetch karein
+    const targets = await fetchActivePushTokens(db, targetUid);
 
     if (targets.length === 0) {
       return res.status(200).json({
@@ -227,7 +335,8 @@ router.post('/send', verifyFirebaseAdmin, async (req, res) => {
       });
     }
 
-    // 2. Expo Push Messages prepare karein (Default Ring + High Priority)
+    // 2. Expo Push Messages prepare karein (preserving exact existing fields + deep-link metadata)
+    const mappedTarget = resolveCustomTarget(actionType, actionTarget);
     const messages = targets.map((target) => ({
       to: target.token,
       sound: 'default',
@@ -236,7 +345,10 @@ router.post('/send', verifyFirebaseAdmin, async (req, res) => {
       priority: 'high',
       channelId: NOTIFICATION_CHANNEL_ID,
       data: {
-        notificationId: notificationId || '',
+        notificationId: persistedCustomId || notificationId || '',
+        category: 'CUSTOM',
+        targetScreen: mappedTarget.targetScreen,
+        targetId: mappedTarget.targetId,
         actionType,
         actionTarget,
         route:
@@ -247,63 +359,12 @@ router.post('/send', verifyFirebaseAdmin, async (req, res) => {
       },
     }));
 
-    // 3. 100-100 ke chunks me Expo Push API par bhejein
-    const messageChunks = chunkArray(messages, 100);
-    const targetChunks = chunkArray(targets, 100);
-
-    let sentCount = 0;
-    let failedCount = 0;
-    const deadUids = [];
-    const expoErrors = [];
-
-    for (let i = 0; i < messageChunks.length; i++) {
-      const result = await postToExpoPush(messageChunks[i]);
-
-      if (Array.isArray(result?.errors) && result.errors.length > 0) {
-        result.errors.forEach((e) => {
-          expoErrors.push(e.message || e.code || 'Expo API error');
-        });
-      }
-
-      const tickets = Array.isArray(result?.data)
-        ? result.data
-        : result?.data
-          ? [result.data]
-          : [];
-
-      tickets.forEach((ticket, idx) => {
-        if (ticket.status === 'ok') {
-          sentCount++;
-        } else {
-          failedCount++;
-          const errReason =
-            ticket?.details?.error || ticket?.message || 'Unknown Expo push error';
-          expoErrors.push(
-            `${errReason}${ticket?.message && ticket?.details?.error ? ` (${ticket.message})` : ''}`
-          );
-
-          if (ticket?.details?.error === 'DeviceNotRegistered') {
-            const deadTarget = targetChunks[i][idx];
-            if (deadTarget?.uid) deadUids.push(deadTarget.uid);
-          }
-        }
-      });
-    }
+    // 3 & 4. Send chunks + mark unregistered tokens inactive
+    const { sentCount, failedCount, totalDevices, expoErrors } =
+      await dispatchExpoMessages(db, targets, messages);
 
     if (expoErrors.length > 0) {
       console.error('Expo Push Delivery Errors:', expoErrors);
-    }
-
-    // 4. Uninstall ho chuke devices ke tokens inactive mark karein
-    if (deadUids.length > 0) {
-      const batch = db.batch();
-      deadUids.forEach((uid) => {
-        batch.update(db.collection('push_tokens').doc(uid), {
-          active: false,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-        });
-      });
-      await batch.commit();
     }
 
     // 5. Notification document me delivery stats save karein
@@ -312,7 +373,7 @@ router.post('/send', verifyFirebaseAdmin, async (req, res) => {
         await db.collection('notifications').doc(notificationId).update({
           pushSentCount: sentCount,
           pushFailedCount: failedCount,
-          totalTargetDevices: targets.length,
+          totalTargetDevices: totalDevices,
         });
       } catch (updateErr) {
         console.warn('Could not update notification stats:', updateErr.message);
@@ -323,7 +384,7 @@ router.post('/send', verifyFirebaseAdmin, async (req, res) => {
       success: sentCount > 0,
       sentCount,
       failedCount,
-      totalDevices: targets.length,
+      totalDevices,
       expoErrors,
     });
   } catch (error) {

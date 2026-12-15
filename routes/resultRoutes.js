@@ -6,6 +6,7 @@ const { RESULT_CATEGORIES, RESULT_STATUSES } = require('../models/ExamResult');
 const SavedResult = require('../models/SavedResult');
 const { optionalUserAuth, requireUserAuth } = require('../middleware/firebaseAuth');
 const { verifyAdminAccess } = require('../middleware/adminAuth');
+const { handleResultNotification } = require('../services/autoNotificationService');
 
 const publicRouter = express.Router();
 const adminRouter = express.Router();
@@ -480,6 +481,18 @@ adminRouter.post('/', async (req, res) => {
     const created = await ExamResult.create(payload);
     invalidateResultsCache();
 
+    const sendAutoNotification = req.body?.sendAutoNotification;
+    const firestore = req.app.locals.firestore || null;
+    setImmediate(() => {
+      handleResultNotification({
+        action: 'created',
+        prevResult: null,
+        nextResult: created,
+        sendAutoNotification,
+        firestore,
+      }).catch((err) => console.error('Result create auto-notification error:', err.message));
+    });
+
     return res.status(201).json({ success: true, message: 'Exam result created.', result: created });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message || 'Failed to create exam result.' });
@@ -513,6 +526,18 @@ adminRouter.put('/:id', async (req, res) => {
 
     const updated = await ExamResult.findByIdAndUpdate(existing._id, payload, { returnDocument: 'after', runValidators: true });
     invalidateResultsCache();
+
+    const sendAutoNotification = req.body?.sendAutoNotification;
+    const firestore = req.app.locals.firestore || null;
+    setImmediate(() => {
+      handleResultNotification({
+        action: 'updated',
+        prevResult: existing,
+        nextResult: updated,
+        sendAutoNotification,
+        firestore,
+      }).catch((err) => console.error('Result update auto-notification error:', err.message));
+    });
 
     return res.status(200).json({ success: true, message: 'Exam result updated.', result: updated });
   } catch (error) {
@@ -601,6 +626,18 @@ adminRouter.patch('/:id/status', async (req, res) => {
       { returnDocument: 'after', runValidators: true }
     );
     invalidateResultsCache();
+
+    const sendAutoNotification = req.body?.sendAutoNotification;
+    const firestore = req.app.locals.firestore || null;
+    setImmediate(() => {
+      handleResultNotification({
+        action: 'status_patched',
+        prevResult: existing,
+        nextResult: updated,
+        sendAutoNotification,
+        firestore,
+      }).catch((err) => console.error('Result status auto-notification error:', err.message));
+    });
 
     return res.status(200).json({ success: true, message: 'Result status updated.', result: updated });
   } catch (error) {
