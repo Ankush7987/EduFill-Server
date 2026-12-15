@@ -151,6 +151,7 @@ const buildSitemapXml = ({ blogs = [], exams = [], mockTests = [] }) => {
   const staticUrls = [
     { loc: '/',                     priority: '1.0',  changefreq: 'daily'   },
     { loc: '/exams',                priority: '0.95', changefreq: 'daily'   },
+    { loc: '/results',              priority: '0.95', changefreq: 'daily'   },
     { loc: '/blogs',                priority: '0.95', changefreq: 'daily'   },
     { loc: '/college-predictor',    priority: '0.9',  changefreq: 'daily'   },
     { loc: '/mock-test',            priority: '0.9',  changefreq: 'daily'   },
@@ -874,6 +875,9 @@ app.get('/api/health', (req, res) => {
 app.use('/api/colleges',      lazyRoute('./routes/collegeRoutes'));
 app.use('/api/blogs',         lazyRoute('./routes/blogRoutes'));
 app.use('/api/exams',         lazyRoute('./routes/examRoutes'));
+app.use('/api/results',       (req, res, next) => require('./routes/resultRoutes').publicRouter(req, res, next));
+app.use('/api/admin/results', (req, res, next) => require('./routes/resultRoutes').adminRouter(req, res, next));
+app.use('/api/profile',       lazyRoute('./routes/profileRoutes'));
 app.use('/api/live',          lazyRoute('./routes/liveConnectRoutes'));
 app.use('/api/notifications', lazyRoute('./routes/notificationRoutes'));
 app.use('/api/remove-bg',     lazyRoute('./routes/bgRemoveRoutes'));

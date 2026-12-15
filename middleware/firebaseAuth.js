@@ -54,12 +54,35 @@ async function firebaseAuth(req, res, next) {
   try {
     const decoded = await admin.auth().verifyIdToken(token, true);
     req.auth = decoded;
+    req.user = decoded;
     req.student = decoded;
     return next();
   } catch (_) {
     return res.status(401).json({ success: false, message: 'Invalid or expired Firebase token.' });
   }
 }
+
+async function optionalUserAuth(req, res, next) {
+  const token = readBearerToken(req);
+  if (!token || !admin.apps?.length) {
+    req.user = null;
+    req.auth = null;
+    return next();
+  }
+
+  try {
+    const decoded = await admin.auth().verifyIdToken(token, true);
+    req.auth = decoded;
+    req.user = decoded;
+    req.student = decoded;
+  } catch (_) {
+    req.user = null;
+    req.auth = null;
+  }
+  return next();
+}
+
+const requireUserAuth = firebaseAuth;
 
 function requireAdmin(req, res, next) {
   if (!req.auth) return res.status(401).json({ success: false, message: 'Authentication required.' });
@@ -105,6 +128,8 @@ function allowInsecureDevelopment(req, res, next) {
 
 module.exports = {
   firebaseAuth,
+  requireUserAuth,
+  optionalUserAuth,
   allowInsecureDevelopment,
   requireAdmin,
   requireAgent,

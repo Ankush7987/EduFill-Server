@@ -12,6 +12,7 @@ const {
   requireInternalKey,
   isAdmin,
 } = require('../middleware/firebaseAuth');
+const { verifyAdminAccess } = require('../middleware/adminAuth');
 const {
   routeRequestToNextAgent,
   acceptRequest,
@@ -577,7 +578,7 @@ router.post('/agent/:agentKey/unblock', firebaseAuth, requireAgent, requireAgent
 // ADMIN / DEBUG API
 // ===========================
 
-router.get('/admin/requests', firebaseAuth, requireAdmin, async (req, res) => {
+router.get('/admin/requests', verifyAdminAccess, async (req, res) => {
   try {
     const requests = await LiveRequest.find().sort({ createdAt: -1 }).limit(200).populate('offerAgentId acceptedAgentId');
     return ok(res, { requests });
@@ -592,6 +593,64 @@ router.post('/admin/request/:id/dispatch', firebaseAuth, requireAdmin, async (re
     return ok(res, { request: result });
   } catch (error) {
     return fail(res, 500, 'Dispatch failed.', error);
+  }
+});
+
+router.patch('/admin/request/:id', verifyAdminAccess, async (req, res) => {
+  try {
+    const id = sanitizeString(req.params.id, 160);
+    if (!id) return fail(res, 400, 'Request ID is required.');
+
+    const query = isObjectId(id)
+      ? { $or: [{ _id: id }, { firebaseRequestId: id }] }
+      : { firebaseRequestId: id };
+
+    const existing = await LiveRequest.findOne(query);
+    if (!existing) return fail(res, 404, 'Live request not found.');
+
+    const allowedStatuses = new Set(Object.values(STATUS));
+    const updates = {};
+
+    if (req.body.status !== undefined) {
+      const nextStatus = sanitizeString(req.body.status, 40);
+      if (!allowedStatuses.has(nextStatus)) {
+        return fail(res, 400, 'Invalid form status.');
+      }
+      updates.status = nextStatus;
+      if (nextStatus === STATUS.COMPLETED && !existing.completedAt) {
+        updates.completedAt = new Date();
+      }
+    }
+
+    if (req.body.applicationNumber !== undefined) {
+      updates.applicationNumber = sanitizeString(req.body.applicationNumber, 120) || null;
+    }
+    if (req.body.officialRemarks !== undefined) {
+      updates.officialRemarks = sanitizeString(req.body.officialRemarks, 1000);
+    }
+    if (req.body.acknowledgementUrl !== undefined) {
+      const rawAck = sanitizeString(req.body.acknowledgementUrl, 1200);
+      if (rawAck && !/^https:\/\//i.test(rawAck)) {
+        return fail(res, 400, 'Acknowledgement URL must start with https://');
+      }
+      updates.acknowledgementUrl = rawAck;
+    }
+    if (req.body.paymentStatus !== undefined) {
+      updates.paymentStatus = sanitizeString(req.body.paymentStatus, 40);
+    }
+    if (req.body.paymentAmount !== undefined) {
+      updates.paymentAmount = sanitizeString(req.body.paymentAmount, 40);
+    }
+
+    const updated = await LiveRequest.findByIdAndUpdate(
+      existing._id,
+      { $set: updates },
+      { new: true, runValidators: true }
+    );
+
+    return ok(res, { request: updated });
+  } catch (error) {
+    return fail(res, 500, 'Unable to update live request.', error);
   }
 });
 

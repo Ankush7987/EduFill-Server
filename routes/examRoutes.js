@@ -3,6 +3,8 @@ const crypto = require('crypto');
 
 const router = express.Router();
 const Exam = require('../models/Exam');
+const SavedExam = require('../models/SavedExam');
+const { optionalUserAuth, requireUserAuth } = require('../middleware/firebaseAuth');
 
 const MAX_TEXT = 1000;
 const MAX_LONG_TEXT = 8000;
@@ -215,7 +217,7 @@ router.get('/admin', verifyAdmin, async (req, res) => {
   }
 });
 
-router.get('/', async (req, res) => {
+router.get('/', optionalUserAuth, async (req, res) => {
   try {
     const filter = { status: { $ne: 'Expired' } };
     if (req.query.category && req.query.category !== 'All') {
@@ -231,7 +233,24 @@ router.get('/', async (req, res) => {
     }
 
     const exams = await Exam.find(filter).sort({ lastDate: -1, createdAt: -1, _id: -1 }).lean();
-    return res.status(200).json(exams);
+
+    let savedSet = new Set();
+    if (req.user?.uid && exams.length > 0) {
+      const savedDocs = await SavedExam.find({
+        userId: String(req.user.uid),
+        examId: { $in: exams.map((e) => e._id) },
+      })
+        .select('examId')
+        .lean();
+      savedSet = new Set(savedDocs.map((doc) => String(doc.examId)));
+    }
+
+    const enrichedExams = exams.map((exam) => ({
+      ...exam,
+      isSaved: savedSet.has(String(exam._id)),
+    }));
+
+    return res.status(200).json(enrichedExams);
   } catch (error) {
     return res.status(500).json({ success: false, message: 'Failed to fetch exams.' });
   }
@@ -253,13 +272,26 @@ router.post('/', verifyAdmin, async (req, res) => {
   }
 });
 
-router.get('/:idOrSlug', async (req, res) => {
+router.get('/:idOrSlug', optionalUserAuth, async (req, res) => {
   try {
     const exam = await findExamByIdOrSlug(req.params.idOrSlug, { includeExpired: false });
     if (!exam) return res.status(404).json({ success: false, message: 'Exam not found.' });
 
+    let isSaved = false;
+    if (req.user?.uid) {
+      const existing = await SavedExam.findOne({
+        userId: String(req.user.uid),
+        examId: exam._id,
+      })
+        .select('_id')
+        .lean();
+      isSaved = Boolean(existing);
+    }
+
+    const enrichedExam = { ...exam, isSaved };
+
     // Client directly destructured output me JSON-LD Structured script inject kar payega
-    return res.status(200).json({ success: true, exam, data: exam, ...exam });
+    return res.status(200).json({ success: true, exam: enrichedExam, data: enrichedExam, ...enrichedExam });
   } catch (error) {
     return res.status(500).json({ success: false, message: 'Failed to fetch exam.' });
   }
@@ -294,6 +326,43 @@ router.delete('/:idOrSlug', verifyAdmin, async (req, res) => {
     return res.status(200).json({ success: true, message: 'Exam deleted successfully.' });
   } catch (error) {
     return res.status(500).json({ success: false, message: 'Failed to delete exam.' });
+  }
+});
+
+router.post('/:examId/save', requireUserAuth, async (req, res) => {
+  try {
+    const { examId } = req.params;
+    if (!isMongoId(examId)) {
+      return res.status(400).json({ success: false, message: 'Invalid exam ID.' });
+    }
+    const exam = await Exam.findById(examId).select('_id').lean();
+    if (!exam) return res.status(404).json({ success: false, message: 'Exam not found.' });
+
+    const userId = String(req.user.uid);
+    await SavedExam.findOneAndUpdate(
+      { userId, examId },
+      { $setOnInsert: { userId, examId } },
+      { upsert: true, new: true }
+    );
+    const savedExamsCount = await SavedExam.countDocuments({ userId });
+    return res.status(200).json({ success: true, isSaved: true, savedExamsCount });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: 'Could not save exam.' });
+  }
+});
+
+router.delete('/:examId/save', requireUserAuth, async (req, res) => {
+  try {
+    const { examId } = req.params;
+    if (!isMongoId(examId)) {
+      return res.status(400).json({ success: false, message: 'Invalid exam ID.' });
+    }
+    const userId = String(req.user.uid);
+    await SavedExam.deleteOne({ userId, examId });
+    const savedExamsCount = await SavedExam.countDocuments({ userId });
+    return res.status(200).json({ success: true, isSaved: false, savedExamsCount });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: 'Could not remove saved exam.' });
   }
 });
 

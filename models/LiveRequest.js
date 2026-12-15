@@ -53,6 +53,10 @@ const liveRequestSchema = new mongoose.Schema({
   skippedAgentNames: [{ type: String }],
 
   applicationNumber: { type: String, default: null },
+  officialRemarks: { type: String, default: '', trim: true, maxlength: 1000 },
+  acknowledgementUrl: { type: String, default: '', trim: true, maxlength: 1200 },
+  paymentStatus: { type: String, default: '', trim: true, maxlength: 40 },
+  paymentAmount: { type: String, default: '', trim: true, maxlength: 40 },
   completedAt: { type: Date, default: null },
   completedByAgentId: { type: mongoose.Schema.Types.ObjectId, ref: 'LiveAgent', default: null },
   completedByAgentName: { type: String, default: null },
