@@ -1,30 +1,95 @@
 'use strict';
 
 const express = require('express');
+const rateLimit = require('express-rate-limit');
+
 const router = express.Router();
 
 const BGCLEAR_ENDPOINT = 'https://www.bgclear.ai/api/v1/remove';
+const REMOVEBG_ENDPOINT = 'https://api.remove.bg/v1.0/removebg';
+const MAX_BASE64_LENGTH = 8 * 1024 * 1024; // ~6MB image limit
+
+const bgRemoveLimiter = rateLimit({
+  windowMs: 15 * 60_000,
+  max: Number(process.env.BG_REMOVE_RATE_LIMIT_MAX || 30),
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    error: 'Too many background removal requests. Please wait a few minutes.',
+  },
+});
+
+const hasConfiguredProvider = () =>
+  Boolean(
+    (process.env.BGCLEAR_API_KEY && process.env.BGCLEAR_API_KEY.trim()) ||
+    (process.env.REMOVE_BG_API_KEY && process.env.REMOVE_BG_API_KEY.trim())
+  );
 
 // Quick status check: https://edufill-server.onrender.com/api/remove-bg/status
 router.get('/status', (req, res) => {
   res.setHeader('Cache-Control', 'no-cache');
   res.status(200).json({
     ok: true,
-    configured: Boolean(process.env.BGCLEAR_API_KEY && process.env.BGCLEAR_API_KEY.trim()),
-    mode: 'preview (0 credits, max 800px)',
+    configured: hasConfiguredProvider(),
+    mode: 'server-proxied',
   });
 });
+
+async function callBgClearProvider({ apiKey, cleanBase64, cleanHex }) {
+  const payload = {
+    image_file_b64: cleanBase64,
+    size: 'preview',
+    format: 'png',
+    store: false,
+  };
+  if (cleanHex) payload.bg_color = cleanHex;
+
+  const invoke = () =>
+    fetch(BGCLEAR_ENDPOINT, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+        Accept: 'image/png',
+      },
+      body: JSON.stringify(payload),
+    });
+
+  let bgRes = await invoke();
+  if (bgRes.status === 503) {
+    const retrySec = Math.min(Math.max(Number(bgRes.headers.get('retry-after')) || 2, 1), 5);
+    await new Promise((resolve) => setTimeout(resolve, retrySec * 1000));
+    bgRes = await invoke();
+  }
+  return bgRes;
+}
+
+async function callRemoveBgProvider({ apiKey, cleanBase64, cleanHex }) {
+  const formData = new FormData();
+  formData.append('image_file_b64', cleanBase64);
+  formData.append('size', 'auto');
+  if (cleanHex) formData.append('bg_color', `#${cleanHex}`);
+
+  return fetch(REMOVEBG_ENDPOINT, {
+    method: 'POST',
+    headers: { 'X-Api-Key': apiKey },
+    body: formData,
+  });
+}
 
 // POST /api/remove-bg
 // Website: returns PNG image bytes
 // Mobile App: call /api/remove-bg?response=json for JSON base64 output
-router.post('/', async (req, res) => {
+router.post('/', bgRemoveLimiter, async (req, res) => {
   try {
-    const apiKey = String(process.env.BGCLEAR_API_KEY || '').trim();
-    if (!apiKey) {
-      return res.status(500).json({
+    const bgClearKey = String(process.env.BGCLEAR_API_KEY || '').trim();
+    const removeBgKey = String(process.env.REMOVE_BG_API_KEY || '').trim();
+
+    if (!bgClearKey && !removeBgKey) {
+      return res.status(503).json({
         success: false,
-        error: 'BGCLEAR_API_KEY Render Environment Variables me set nahi hai.',
+        error: 'Background removal service is not configured on the server.',
       });
     }
 
@@ -32,82 +97,58 @@ router.post('/', async (req, res) => {
     if (!imageBase64 || typeof imageBase64 !== 'string') {
       return res.status(400).json({
         success: false,
-        error: 'imageBase64 required hai.',
+        error: 'imageBase64 is required.',
       });
     }
 
-    // "data:image/jpeg;base64,..." prefix ho to strip kar dein
+    if (imageBase64.length > MAX_BASE64_LENGTH) {
+      return res.status(413).json({
+        success: false,
+        error: 'Image payload is too large (max ~6MB).',
+      });
+    }
+
     const cleanBase64 = imageBase64.includes(',')
       ? imageBase64.split(',')[1].trim()
       : imageBase64.trim();
 
-    if (!cleanBase64) {
+    if (!cleanBase64 || !/^[A-Za-z0-9+/=\s]+$/.test(cleanBase64)) {
       return res.status(400).json({
         success: false,
-        error: 'Valid image data nahi mila.',
+        error: 'Valid base64 image data is required.',
       });
     }
 
-    const payload = {
-      image_file_b64: cleanBase64,
-      size: 'preview', // 0 credits (free unlimited, <= 800px)
-      format: 'png',
-      store: false,    // Privacy: bgclear server par image history save nahi hogi
-    };
+    const rawHex = String(bgColor || '').replace(/^#/, '').trim();
+    const cleanHex = /^[0-9a-fA-F]{6}$/.test(rawHex) ? rawHex : '';
 
-    // Valid 6-digit hex color diya ho (jaise 'ffffff') tabhi bg_color bhejein; warna transparent PNG aayega
-    const cleanHex = String(bgColor || '').replace(/^#/, '').trim();
-    if (/^[0-9a-fA-F]{6}$/.test(cleanHex)) {
-      payload.bg_color = cleanHex;
-    }
-
-    const callBgClear = () =>
-      fetch(BGCLEAR_ENDPOINT, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          'Content-Type': 'application/json',
-          Accept: 'image/png',
-        },
-        body: JSON.stringify(payload),
-      });
-
-    let bgRes = await callBgClear();
-
-    // Agar GPU busy (503) aaye to Retry-After ke baad 1 baar auto-retry
-    if (bgRes.status === 503) {
-      const retrySec = Math.min(Math.max(Number(bgRes.headers.get('retry-after')) || 2, 1), 5);
-      await new Promise((resolve) => setTimeout(resolve, retrySec * 1000));
-      bgRes = await callBgClear();
-    }
-
-    if (!bgRes.ok) {
-      const errText = await bgRes.text().catch(() => '');
-      console.error('BGClear API Error:', bgRes.status, errText);
-
-      if (bgRes.status === 401 || bgRes.status === 403) {
-        return res.status(bgRes.status).json({
-          success: false,
-          error: 'BGClear API key invalid ya revoked hai. Render me key verify karein.',
-        });
+    let upstreamRes = null;
+    if (bgClearKey) {
+      upstreamRes = await callBgClearProvider({ apiKey: bgClearKey, cleanBase64, cleanHex });
+      if (!upstreamRes.ok && removeBgKey) {
+        upstreamRes = await callRemoveBgProvider({ apiKey: removeBgKey, cleanBase64, cleanHex });
       }
-      if (bgRes.status === 429) {
+    } else {
+      upstreamRes = await callRemoveBgProvider({ apiKey: removeBgKey, cleanBase64, cleanHex });
+    }
+
+    if (!upstreamRes.ok) {
+      if (upstreamRes.status === 429) {
         return res.status(429).json({
           success: false,
-          error: 'Too many requests right now (rate limit). 10 seconds baad try karein.',
+          error: 'Too many requests right now. Please try again in a few seconds.',
         });
       }
-      return res.status(bgRes.status).json({
+      return res.status(502).json({
         success: false,
-        error: 'Background remove nahi ho paya. Dobara try karein.',
+        error: 'Background removal failed. Please try again.',
       });
     }
 
-    const arrayBuffer = await bgRes.arrayBuffer();
+    const arrayBuffer = await upstreamRes.arrayBuffer();
     const imgBuffer = Buffer.from(arrayBuffer);
-    const creditsCharged = bgRes.headers.get('x-credits-charged') || '0';
+    const creditsCharged = upstreamRes.headers.get('x-credits-charged') || '0';
 
-    // Mobile App (React Native) ke liye JSON base64 response
     if (req.query.response === 'json') {
       return res.status(200).json({
         success: true,
@@ -116,13 +157,12 @@ router.post('/', async (req, res) => {
       });
     }
 
-    // Website ke liye direct binary PNG response
     res.setHeader('Content-Type', 'image/png');
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Credits-Charged', creditsCharged);
     return res.status(200).send(imgBuffer);
   } catch (err) {
-    console.error('Remove-BG Server Error:', err);
+    console.error('Remove-BG Server Error:', err?.message || err);
     return res.status(500).json({
       success: false,
       error: 'Server error while removing background.',

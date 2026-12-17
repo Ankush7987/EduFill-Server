@@ -88,7 +88,13 @@ async function verifyFirebaseAdmin(req, res, next) {
     }
 
     const idToken = authHeader.split('Bearer ')[1].trim();
-    const decoded = await admin.auth().verifyIdToken(idToken);
+    const decoded = await admin.auth().verifyIdToken(idToken, true);
+    if (
+      String(decoded?.firebase?.sign_in_provider || '').toLowerCase() === 'password' &&
+      decoded.email_verified !== true
+    ) {
+      return res.status(403).json({ message: 'Email verification required.' });
+    }
     const email = (decoded.email || '').toLowerCase();
 
     if (

@@ -1,10 +1,17 @@
 const express = require('express');
+const mongoose = require('mongoose');
+const rateLimit = require('express-rate-limit');
 const admin = require('firebase-admin');
+const Exam = require('../models/Exam');
 const LiveAgent = require('../models/LiveAgent');
 const LiveRequest = require('../models/LiveRequest');
 const LiveOffer = require('../models/LiveOffer');
-const LiveChat = require('../models/LiveChat');
+const PaymentConfig = require('../models/PaymentConfig');
 const firebaseStudentAuth = require('../middleware/firebaseStudentAuth');
+const {
+  resolveServerAmountPaise,
+  normalizeCategoryLabel,
+} = require('../services/paymentPriceConfig');
 const {
   firebaseAuth,
   requireAdmin,
@@ -41,8 +48,13 @@ function hasDocs(docs = {}) {
 
 router.get('/health', (req, res) => ok(res, { message: 'Edufills Live API is working', time: new Date().toISOString() }));
 
-const MAX_CHAT_MESSAGE_LENGTH = Number(process.env.MAX_CHAT_MESSAGE_LENGTH || 2000);
-const MAX_CHAT_HISTORY_MESSAGES = Number(process.env.MAX_CHAT_HISTORY_MESSAGES || 200);
+const agentLoginLimiter = rateLimit({
+  windowMs: 15 * 60_000,
+  max: Number(process.env.AGENT_LOGIN_RATE_LIMIT || 30),
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: 'Too many agent login attempts. Please wait a few minutes.' },
+});
 
 function sanitizeString(value, maxLength = 500) {
   return String(value || '')
@@ -50,37 +62,6 @@ function sanitizeString(value, maxLength = 500) {
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, maxLength);
-}
-
-function normalizeSenderType(value) {
-  const type = sanitizeString(value, 30).toLowerCase();
-
-  if (['agent', 'expert', 'employee', 'staff'].includes(type)) return 'agent';
-  if (['admin', 'administrator'].includes(type)) return 'admin';
-  if (['system', 'bot'].includes(type)) return 'system';
-  return 'student';
-}
-
-function makeRoomCandidates(roomId) {
-  const clean = sanitizeString(roomId, 160);
-  return Array.from(new Set([
-    clean,
-    `live:${clean}`,
-    `request:${clean}`,
-    `room:${clean}`,
-    `room_${clean}`,
-  ].filter(Boolean)));
-}
-
-function getRoomIdFromRequest(req) {
-  return sanitizeString(
-    req.params.roomId ||
-    req.params.requestId ||
-    req.body.roomId ||
-    req.body.requestId ||
-    req.body.firebaseRequestId,
-    160
-  );
 }
 
 const isObjectId = (value) => /^[0-9a-fA-F]{24}$/.test(String(value || ''));
@@ -113,193 +94,52 @@ async function requireAgentOwnership(req, res, next) {
   }
 }
 
-async function findRequestForRoom(roomId) {
-  const candidates = makeRoomCandidates(roomId);
-  const mongoId = candidates.find(isObjectId);
-  return LiveRequest.findOne({
-    $or: [
-      ...(mongoId ? [{ _id: mongoId }] : []),
-      { firebaseRequestId: { $in: candidates } },
-    ],
-  });
-}
-
-async function authorizeChatAccess(req, res, next) {
-  try {
-    const roomId = getRoomIdFromRequest(req);
-    if (!roomId) return fail(res, 400, 'roomId/requestId is required.');
-
-    const request = await findRequestForRoom(roomId);
-    if (!request) return fail(res, 404, 'Live request not found.');
-
-    const userId = String(req.auth.uid || '');
-    if (isAdmin(req.auth)) {
-      req.liveChat = { roomId, request, role: 'admin', senderId: userId, senderName: sanitizeString(req.auth.name || req.auth.email || 'Administrator', 80) };
-      return next();
-    }
-    if (userId && [request.firebaseUserId, request.userId].map(String).includes(userId)) {
-      req.liveChat = { roomId, request, role: 'student', senderId: userId, senderName: sanitizeString(request.name || 'Student', 80) };
-      return next();
-    }
-
-    const agent = await LiveAgent.findOne({
-      $or: [{ firebaseUid: userId }, { email: String(req.auth.email || '').toLowerCase() }],
-    });
-    const assignedAgentIds = [request.acceptedAgentId, request.offerAgentId].filter(Boolean).map(String);
-    if (agent && agentMatchesIdentity(agent, req.auth) && assignedAgentIds.includes(String(agent._id))) {
-      req.liveChat = { roomId, request, agent, role: 'agent', senderId: String(agent._id), senderName: sanitizeString(agent.name || 'Edufills Agent', 80) };
-      return next();
-    }
-
-    return fail(res, 403, 'You do not have access to this chat.');
-  } catch (error) {
-    return fail(res, 500, 'Unable to verify chat access.', error);
-  }
-}
-
-function buildRestMessage(req) {
-  const body = req.body || {};
-  const identity = req.liveChat;
-  return {
-    senderId: sanitizeString(identity?.senderId || '', 120),
-    senderName: sanitizeString(identity?.senderName || '', 80),
-    senderType: normalizeSenderType(identity?.role || 'student'),
-    text: sanitizeString(body.text || body.message || body.content || '', MAX_CHAT_MESSAGE_LENGTH),
-    timestamp: new Date(),
-  };
-}
-
-async function getRequestMeta(roomId) {
-  try {
-    const candidates = makeRoomCandidates(roomId);
-    const mongoId = candidates.find((id) => /^[0-9a-fA-F]{24}$/.test(id));
-
-    const request = await LiveRequest.findOne({
-      $or: [
-        ...(mongoId ? [{ _id: mongoId }] : []),
-        { firebaseRequestId: { $in: candidates } },
-      ],
-    }).lean();
-
-    if (!request) return {};
-
-    return {
-      requestId: String(request._id || ''),
-      firebaseRequestId: request.firebaseRequestId || '',
-      studentId: request.firebaseUserId || request.userId || '',
-      agentId: String(request.acceptedAgentId || request.offerAgentId || ''),
-      studentName: request.name || request.studentName || 'Student',
-      agentName: request.acceptedAgentName || request.offerAgentName || 'Expert Agent',
-    };
-  } catch (error) {
-    console.warn('Unable to read request meta for chat:', error.message);
-    return {};
-  }
-}
-
-function emitChatMessage(req, roomId, message) {
-  const io = req.app.get('io') || req.app.locals.io;
-  if (!io) return;
-
-  const payload = { ...message, roomId };
-  io.to(roomId).emit('receive_message', payload);
-  io.to(roomId).emit('receiveMessage', payload);
-  io.to(roomId).emit('chat:new_message', payload);
-  io.to(roomId).emit('live:message', payload);
-}
-
-// ===========================
-// LIVE CHAT REST API
-// Works with both roomId and requestId so frontend can call any one of these:
-// GET  /api/live/chat/:roomId/messages
-// POST /api/live/chat/:roomId/message
-// GET  /api/live/request/:requestId/chat
-// POST /api/live/request/:requestId/chat/message
-// ===========================
-
-router.get(['/chat/:roomId', '/chat/:roomId/messages', '/request/:requestId/chat', '/request/:requestId/messages'], firebaseAuth, authorizeChatAccess, async (req, res) => {
-  try {
-    const roomId = getRoomIdFromRequest(req);
-    if (!roomId) return fail(res, 400, 'roomId/requestId is required.');
-
-    const candidates = makeRoomCandidates(roomId);
-    const chat = await LiveChat.findOne({ roomId: { $in: candidates } }).lean();
-
-    return ok(res, {
-      roomId: chat?.roomId || roomId,
-      chat: chat || null,
-      messages: (chat?.messages || []).slice(-MAX_CHAT_HISTORY_MESSAGES),
-    });
-  } catch (error) {
-    return fail(res, 500, 'Unable to load chat messages.', error);
-  }
-});
-
-router.post(['/chat/:roomId/message', '/chat/:roomId/messages', '/request/:requestId/chat/message', '/request/:requestId/messages'], firebaseAuth, authorizeChatAccess, async (req, res) => {
-  try {
-    const roomId = getRoomIdFromRequest(req);
-    const message = buildRestMessage(req);
-
-    if (!roomId) return fail(res, 400, 'roomId/requestId is required.');
-    if (!message.text) return fail(res, 400, 'Message text is required.');
-
-    const meta = await getRequestMeta(roomId);
-
-    await LiveChat.findOneAndUpdate(
-      { roomId },
-      {
-        $set: {
-          updatedAt: new Date(),
-          isClosed: false,
-        },
-        $setOnInsert: {
-          roomId,
-          requestId: meta.requestId || String(req.liveChat.request._id),
-          firebaseRequestId: meta.firebaseRequestId || req.liveChat.request.firebaseRequestId || '',
-          studentId: meta.studentId || req.liveChat.request.firebaseUserId || req.liveChat.request.userId || '',
-          agentId: meta.agentId || String(req.liveChat.request.acceptedAgentId || req.liveChat.request.offerAgentId || ''),
-          studentName: sanitizeString(meta.studentName || req.liveChat.request.name || 'Student', 80),
-          agentName: sanitizeString(meta.agentName || req.liveChat.request.acceptedAgentName || req.liveChat.request.offerAgentName || 'Expert Agent', 80),
-          messages: [],
-        },
-        $push: {
-          messages: {
-            $each: [message],
-            $slice: -MAX_CHAT_HISTORY_MESSAGES,
-          },
-        },
-      },
-      {
-        upsert: true,
-        runValidators: true,
-        returnDocument: 'after',
-      }
-    );
-
-    emitChatMessage(req, roomId, message);
-
-    return res.status(201).json({ success: true, roomId, message });
-  } catch (error) {
-    return fail(res, 500, 'Message could not be sent.', error);
-  }
-});
-
-
 // ===========================
 // STUDENT API
 // ===========================
 
 router.post(['/student/request', '/student/live-requests'], firebaseStudentAuth, async (req, res) => {
   try {
-    const { name, mobile, exam, documents = {}, vaultDocuments = {} } = req.body;
+    const {
+      name,
+      mobile,
+      exam,
+      examId = '',
+      category = 'General',
+      documents = {},
+      vaultDocuments = {},
+    } = req.body;
     if (!name || !mobile || !exam) return fail(res, 400, 'name, mobile and exam are required.');
 
     const active = await LiveRequest.findOne({
-      firebaseUserId: req.student.uid,
+      $or: [{ firebaseUserId: req.student.uid }, { userId: req.student.uid }],
       status: { $in: [STATUS.SEARCHING, STATUS.OFFERED, STATUS.ACCEPTED, STATUS.IN_PROGRESS] },
     }).sort({ createdAt: -1 });
 
     if (active) return ok(res, { request: active, message: 'Existing active request returned.' });
+
+    const cleanCategory = normalizeCategoryLabel(category);
+    const cleanExamId = sanitizeString(examId, 120);
+    const [configDoc, examDoc] = await Promise.all([
+      PaymentConfig.findOne({ key: 'default' }).lean().catch(() => null),
+      mongoose.connection.readyState === 1 && cleanExamId && isObjectId(cleanExamId)
+        ? Exam.findById(cleanExamId).select('title examName slug feeBreakdown fees').lean().catch(() => null)
+        : Promise.resolve(null),
+    ]);
+
+    const {
+      amountPaise,
+      formFeePaise,
+      fillupChargePaise,
+      examId: resolvedExamId,
+    } = resolveServerAmountPaise({
+      serviceType: exam,
+      exam,
+      examId: cleanExamId,
+      category: cleanCategory,
+      examDoc,
+      configDoc,
+    });
 
     const mergedDocs = { ...vaultDocuments, ...documents };
 
@@ -311,6 +151,12 @@ router.post(['/student/request', '/student/live-requests'], firebaseStudentAuth,
       name,
       mobile,
       exam,
+      examId: resolvedExamId || cleanExamId,
+      category: cleanCategory,
+      paymentStatus: 'Due',
+      paymentAmount: String(Math.round(amountPaise / 100)),
+      formFeePaise,
+      fillupChargePaise,
       documents: mergedDocs,
       vaultDocuments: mergedDocs,
       hasUploadedDocuments: hasDocs(mergedDocs),
@@ -318,9 +164,16 @@ router.post(['/student/request', '/student/live-requests'], firebaseStudentAuth,
       routingStatus: 'created',
     });
 
-    routeRequestToNextAgent(request._id, { reason: 'student_api_new_request' }).catch(console.error);
+    const routed = await routeRequestToNextAgent(request._id, {
+      reason: 'student_api_new_request',
+      force: true,
+      resetSkippedIfWaiting: true,
+    }).catch((err) => {
+      console.error('Initial live request routing failed:', err.message);
+      return null;
+    });
 
-    return res.status(201).json({ success: true, request });
+    return res.status(201).json({ success: true, request: routed || request });
   } catch (error) {
     console.error(error);
     return fail(res, 500, 'Request create failed.', error);
@@ -329,10 +182,226 @@ router.post(['/student/request', '/student/live-requests'], firebaseStudentAuth,
 
 router.get(['/student/requests', '/student/live-requests'], firebaseStudentAuth, async (req, res) => {
   try {
-    const requests = await LiveRequest.find({ firebaseUserId: req.student.uid }).sort({ createdAt: -1 }).limit(50);
-    return ok(res, { requests });
+    // Also check if any searching request exceeded 2-minute wait timeout
+    const { WAIT_TIMEOUT_MS, expireStaleWaitTimeoutRequests } = require('../services/liveDispatcher');
+    if (WAIT_TIMEOUT_MS > 0) {
+      await expireStaleWaitTimeoutRequests().catch(() => {});
+    }
+    const requests = await LiveRequest.find({
+      $or: [{ firebaseUserId: req.student.uid }, { userId: req.student.uid }],
+    })
+      .sort({ createdAt: -1 })
+      .limit(100);
+    return ok(res, {
+      requests,
+      waitTimeoutMs: WAIT_TIMEOUT_MS || 120000,
+    });
   } catch (error) {
     return fail(res, 500, 'Unable to load requests.', error);
+  }
+});
+
+// ===========================
+// SLOT BOOKING API (Protected + No PII in availability)
+// ===========================
+router.get('/slots/availability', async (req, res) => {
+  try {
+    const selectedDate = sanitizeString(req.query?.date, 20);
+    if (!selectedDate || !/^\d{4}-\d{2}-\d{2}$/.test(selectedDate)) {
+      return ok(res, { bookedSlots: [] });
+    }
+    if (!admin.apps?.length) {
+      return ok(res, { bookedSlots: [] });
+    }
+    const db = admin.firestore();
+    const snap = await db.collection('Slot_Bookings').where('selectedDate', '==', selectedDate).get();
+    const bookedSlots = [];
+    snap.forEach((docSnap) => {
+      const b = docSnap.data() || {};
+      if (['Pending', 'Confirmed'].includes(String(b.status || '').trim()) && b.selectedSlot) {
+        bookedSlots.push(b.selectedSlot);
+      }
+    });
+    return ok(res, { bookedSlots: Array.from(new Set(bookedSlots)) });
+  } catch (error) {
+    return fail(res, 500, 'Unable to check slot availability.', error);
+  }
+});
+
+router.post('/slots/book', firebaseStudentAuth, async (req, res) => {
+  try {
+    const formType = sanitizeString(req.body?.formType || req.body?.exam, 160);
+    const examId = sanitizeString(req.body?.examId, 120);
+    const category = normalizeCategoryLabel(req.body?.category || 'General');
+    const fullName = sanitizeString(req.body?.fullName, 120);
+    const phone = sanitizeString(req.body?.phone, 20).replace(/\D/g, '').slice(-10);
+    const email = sanitizeString(req.body?.email || req.student.email, 160).toLowerCase();
+    const selectedDate = sanitizeString(req.body?.selectedDate, 20);
+    const selectedSlot = sanitizeString(req.body?.selectedSlot, 40);
+    const message = sanitizeString(req.body?.message, 500);
+
+    if (!formType || !fullName || !/^[6-9]\d{9}$/.test(phone) || !selectedDate || !selectedSlot) {
+      return fail(res, 400, 'Please fill all required slot booking fields cleanly.');
+    }
+    if (!admin.apps?.length) {
+      return fail(res, 503, 'Booking service unavailable.');
+    }
+
+    const db = admin.firestore();
+    const existingSnap = await db.collection('Slot_Bookings').where('selectedDate', '==', selectedDate).get();
+    const conflict = existingSnap.docs.some((d) => {
+      const data = d.data() || {};
+      return data.selectedSlot === selectedSlot && ['Pending', 'Confirmed'].includes(String(data.status || '').trim());
+    });
+    if (conflict) {
+      return fail(res, 409, 'This slot has just been booked. Please select another slot.');
+    }
+
+    const [configDoc, examDoc] = await Promise.all([
+      PaymentConfig.findOne({ key: 'default' }).lean().catch(() => null),
+      mongoose.connection.readyState === 1 && examId && isObjectId(examId)
+        ? Exam.findById(examId).select('title examName slug feeBreakdown fees').lean().catch(() => null)
+        : Promise.resolve(null),
+    ]);
+
+    const {
+      amountPaise,
+      formFeePaise,
+      fillupChargePaise,
+      examId: resolvedExamId,
+    } = resolveServerAmountPaise({
+      serviceType: formType,
+      exam: formType,
+      examId,
+      category,
+      examDoc,
+      configDoc,
+    });
+
+    const nowStr = Date.now().toString().slice(-6);
+    const rand = Math.floor(100 + Math.random() * 900);
+    const bookingId = `EDU-SLOT-${nowStr}${rand}`;
+
+    const docPayload = {
+      bookingId,
+      userId: String(req.student.uid),
+      uid: String(req.student.uid),
+      formType,
+      exam: formType,
+      examId: resolvedExamId || examId,
+      category,
+      fullName,
+      phone,
+      email: email || null,
+      selectedDate,
+      selectedSlot,
+      message: message || null,
+      status: 'Pending',
+      source: 'Book Slot Page',
+      paymentStatus: 'Pending',
+      paymentAmount: String(Math.round(amountPaise / 100)),
+      formFeePaise,
+      fillupChargePaise,
+      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+    };
+
+    const ref = await db.collection('Slot_Bookings').add(docPayload);
+    return res.status(201).json({
+      success: true,
+      booking: {
+        docId: ref.id,
+        ...docPayload,
+        createdAt: new Date().toISOString(),
+        amountPaise,
+      },
+    });
+  } catch (error) {
+    console.error('Slot book error:', error.message);
+    return fail(res, 500, 'Could not book slot right now.', error);
+  }
+});
+
+router.get('/slots/my', firebaseStudentAuth, async (req, res) => {
+  try {
+    if (!admin.apps?.length) return ok(res, { bookings: [] });
+    const db = admin.firestore();
+    const snap = await db
+      .collection('Slot_Bookings')
+      .where('userId', '==', String(req.student.uid))
+      .get();
+
+    const bookings = snap.docs
+      .map((d) => {
+        const data = d.data() || {};
+        return {
+          docId: d.id,
+          bookingId: data.bookingId || d.id,
+          examName: data.formType || data.exam || 'Slot Booking',
+          examId: data.examId || '',
+          category: data.category || 'General',
+          fullName: data.fullName || '',
+          phone: data.phone || '',
+          email: data.email || '',
+          selectedDate: data.selectedDate || '',
+          selectedSlot: data.selectedSlot || '',
+          message: data.message || '',
+          officialRemarks: data.officialRemarks || '',
+          status: data.status || 'Pending',
+          paymentStatus: data.paymentStatus || 'Pending',
+          paymentAmount: data.paymentAmount || '',
+          paymentId: data.paymentId || '',
+          formFeePaise: Number(data.formFeePaise || 0),
+          fillupChargePaise: Number(data.fillupChargePaise || 0),
+          createdAt: data.createdAt?.toDate?.()?.toISOString?.() || data.createdAt || null,
+        };
+      })
+      .sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+    return ok(res, { bookings });
+  } catch (error) {
+    return fail(res, 500, 'Unable to load slot bookings.', error);
+  }
+});
+
+router.get('/slots/track/:bookingId', firebaseStudentAuth, async (req, res) => {
+  try {
+    const cleanId = sanitizeString(req.params.bookingId, 120);
+    if (!cleanId) return fail(res, 400, 'Booking ID is required.');
+    if (!admin.apps?.length) return fail(res, 503, 'Booking service unavailable.');
+    const db = admin.firestore();
+    const byCode = await db.collection('Slot_Bookings').where('bookingId', '==', cleanId).limit(1).get();
+    let docSnap = byCode.empty ? null : byCode.docs[0];
+    if (!docSnap) {
+      const byDoc = await db.collection('Slot_Bookings').doc(cleanId).get().catch(() => null);
+      if (byDoc?.exists) docSnap = byDoc;
+    }
+    if (!docSnap) return fail(res, 404, 'Booking not found.');
+    const data = docSnap.data() || {};
+    const owner = String(data.userId || data.uid || '');
+    if (owner && owner !== String(req.student.uid)) {
+      return fail(res, 403, 'Access denied for this booking.');
+    }
+    return ok(res, {
+      booking: {
+        docId: docSnap.id,
+        bookingId: data.bookingId || docSnap.id,
+        examName: data.formType || data.exam || 'Slot Booking',
+        examId: data.examId || '',
+        category: data.category || 'General',
+        fullName: data.fullName || '',
+        selectedDate: data.selectedDate || '',
+        selectedSlot: data.selectedSlot || '',
+        status: data.status || 'Pending',
+        paymentStatus: data.paymentStatus || 'Pending',
+        paymentAmount: data.paymentAmount || '',
+        paymentId: data.paymentId || '',
+        formFeePaise: Number(data.formFeePaise || 0),
+        fillupChargePaise: Number(data.fillupChargePaise || 0),
+        officialRemarks: data.officialRemarks || '',
+        createdAt: data.createdAt?.toDate?.()?.toISOString?.() || null,
+      },
+    });
+  } catch (error) {
+    return fail(res, 500, 'Unable to track booking.', error);
   }
 });
 
@@ -368,16 +437,6 @@ router.patch(['/student/request/:id/cancel', '/student/live-requests/:id/cancel'
       }, { merge: true });
     }
 
-    try {
-      const { emitToLiveStudent, emitToLiveAdmin } = require('../services/liveSocketHub');
-      emitToLiveStudent(request.firebaseUserId || request.userId, 'live:request_cancelled', {
-        requestId: String(request._id),
-        firebaseRequestId: request.firebaseRequestId,
-        status: 'Cancelled',
-      });
-      emitToLiveAdmin('live:request_cancelled', { requestId: String(request._id) });
-    } catch (_) {}
-
     return ok(res, { request });
   } catch (error) {
     return fail(res, 500, 'Cancel failed.', error);
@@ -387,6 +446,124 @@ router.patch(['/student/request/:id/cancel', '/student/live-requests/:id/cancel'
 // ===========================
 // AGENT API
 // ===========================
+
+// Server-side Agent authentication: verifies Name/Email + PIN against Firestore Employees
+// and mints a Firebase Custom Token with { agent: true, staff: true, employeeId }.
+router.post('/agent/login', agentLoginLimiter, async (req, res) => {
+  try {
+    const cleanName = sanitizeString(req.body?.name || req.body?.agentName, 120);
+    const cleanPin = sanitizeString(req.body?.pin, 30);
+
+    if (!cleanName || !cleanPin) {
+      return fail(res, 400, 'Agent Name and Access PIN are required.');
+    }
+    if (!admin.apps?.length) {
+      return fail(res, 503, 'Authentication service is unavailable.');
+    }
+
+    const db = admin.firestore();
+    const candidates = [cleanPin];
+    if (/^\d+$/.test(cleanPin)) candidates.push(Number(cleanPin));
+
+    let matchedDoc = null;
+    for (const pinVal of candidates) {
+      const snap = await db.collection('Employees').where('pin', '==', pinVal).get();
+      for (const docSnap of snap.docs) {
+        const data = docSnap.data() || {};
+        const docName = String(data.name || '').trim().toLowerCase();
+        const docEmail = String(data.email || '').trim().toLowerCase();
+        if (docName === cleanName.toLowerCase() || (docEmail && docEmail === cleanName.toLowerCase())) {
+          matchedDoc = docSnap;
+          break;
+        }
+      }
+      if (matchedDoc) break;
+    }
+
+    if (!matchedDoc) {
+      return fail(res, 401, 'Invalid Agent Name or Access PIN.');
+    }
+
+    const empData = matchedDoc.data() || {};
+    if (empData.active === false) {
+      return fail(res, 403, 'This agent account has been deactivated.');
+    }
+
+    const firebaseUid = `agent_${matchedDoc.id}`;
+    const empEmail = sanitizeString(empData.email || '', 160).toLowerCase();
+    const institute = sanitizeString(empData.institute || 'Online', 120) || 'Online';
+    const isOnlineRole =
+      empData.agentType === 'online' ||
+      empData.isOnlineAgent === true ||
+      institute.toLowerCase().includes('online');
+    const resolvedType = isOnlineRole ? 'online' : 'camp';
+
+    const agentDoc = await LiveAgent.findOneAndUpdate(
+      { employeeId: matchedDoc.id },
+      {
+        $set: {
+          employeeId: matchedDoc.id,
+          name: sanitizeString(empData.name || cleanName, 120),
+          institute,
+          phone: sanitizeString(empData.phone || empData.mobile || '', 30),
+          email: empEmail,
+          firebaseUid,
+          skills: Array.isArray(empData.skills) && empData.skills.length ? empData.skills : ['ALL'],
+          agentType: resolvedType,
+          active: true,
+          lastHeartbeatAt: new Date(),
+        },
+      },
+      { upsert: true, returnDocument: 'after' }
+    );
+
+    const activeForLogin = agentDoc?._id
+      ? await LiveRequest.find({
+          acceptedAgentId: agentDoc._id,
+          status: { $in: [STATUS.ACCEPTED, STATUS.IN_PROGRESS] },
+        }).limit(1)
+      : [];
+    const verifiedBusy = activeForLogin.length > 0;
+    if (agentDoc?.isBusy && !verifiedBusy) {
+      await LiveAgent.updateOne(
+        { _id: agentDoc._id },
+        { $set: { isBusy: false, currentLiveRequestId: null } }
+      ).catch(() => {});
+      await db.collection('Employees').doc(matchedDoc.id).set(
+        { busy: false, isBusy: false, currentLiveRequestId: null, currentStudentId: null },
+        { merge: true }
+      ).catch(() => {});
+    }
+
+    const customToken = await admin.auth().createCustomToken(firebaseUid, {
+      agent: true,
+      staff: true,
+      role: 'agent',
+      employeeId: matchedDoc.id,
+      ...(empEmail ? { email: empEmail } : {}),
+    });
+
+    const { pin: _hiddenPin, ...safeEmpData } = empData;
+
+    return ok(res, {
+      customToken,
+      agent: {
+        id: matchedDoc.id,
+        employeeId: matchedDoc.id,
+        ...safeEmpData,
+        agentType: resolvedType,
+        isOnlineAgent: isOnlineRole,
+        isLiveOnline: Boolean(agentDoc?.isLiveOnline || empData.isLiveOnline),
+        isBusy: verifiedBusy,
+        busy: verifiedBusy,
+        currentLiveRequestId: verifiedBusy ? agentDoc?.currentLiveRequestId || null : null,
+      },
+    });
+  } catch (error) {
+    console.error('Agent login error:', error.message);
+    return fail(res, 500, 'Unable to sign in agent right now.', error);
+  }
+});
 
 // Agent panel should call this once after existing Firestore login.
 // Body: { employeeId, name, institute, phone, skills }
@@ -418,7 +595,7 @@ router.post('/agent/sync', firebaseAuth, requireAgent, async (req, res) => {
       ? 'online'
       : 'camp';
 
-    const agent = await LiveAgent.findOneAndUpdate(
+    let agent = await LiveAgent.findOneAndUpdate(
       { employeeId },
       {
         $set: {
@@ -436,6 +613,22 @@ router.post('/agent/sync', firebaseAuth, requireAgent, async (req, res) => {
       },
       { upsert: true, returnDocument: 'after' }
     );
+
+    // Self-heal stale busy flag whenever no active Accepted / In Progress request exists for this agent
+    if (agent?.isBusy) {
+      const activeAssigned = await LiveRequest.find({
+        acceptedAgentId: agent._id,
+        status: { $in: [STATUS.ACCEPTED, STATUS.IN_PROGRESS] },
+      }).limit(1);
+      if (!activeAssigned.length) {
+        agent =
+          (await LiveAgent.findOneAndUpdate(
+            { _id: agent._id },
+            { $set: { isBusy: false, currentLiveRequestId: null } },
+            { returnDocument: 'after' }
+          )) || { ...agent, isBusy: false, currentLiveRequestId: null };
+      }
+    }
 
     return ok(res, { agent });
   } catch (error) {
@@ -463,8 +656,18 @@ router.patch(['/agent/:agentKey/live', '/agent/:agentKey/live-status'], firebase
     if (!agent) return fail(res, 404, 'Agent not found. Call /agent/sync first.');
 
     if (isLiveOnline) {
-      const waiting = await LiveRequest.findOne({ status: STATUS.SEARCHING, offerAgentId: null }).sort({ createdAt: 1 });
-      if (waiting) routeRequestToNextAgent(waiting._id, { reason: 'agent_came_live' }).catch(console.error);
+      const waitingList = await LiveRequest.find({
+        status: { $in: [STATUS.SEARCHING, STATUS.OFFERED] },
+        $or: [{ offerAgentId: null }, { offerExpiresAt: { $lte: new Date() } }],
+      }).sort({ createdAt: 1 }).limit(10);
+
+      for (const waiting of waitingList) {
+        await routeRequestToNextAgent(waiting._id, {
+          reason: 'agent_came_live',
+          force: true,
+          resetSkippedIfWaiting: true,
+        }).catch(console.error);
+      }
     }
 
     return ok(res, { agent });
@@ -484,11 +687,20 @@ router.post('/agent/:agentKey/heartbeat', firebaseAuth, requireAgent, requireAge
 
 router.get('/agent/:agentKey/offers', firebaseAuth, requireAgent, requireAgentOwnership, async (req, res) => {
   try {
-    const offers = await LiveRequest.find({
+    // Keep active polling agent's heartbeat fresh so background tab timer throttling never stalls routing.
+    await LiveAgent.updateOne({ _id: req.liveAgent._id }, { $set: { lastHeartbeatAt: new Date() } });
+
+    const now = new Date();
+    const rawOffers = await LiveRequest.find({
       offerAgentId: req.liveAgent._id,
       status: STATUS.OFFERED,
-      offerExpiresAt: { $gt: new Date() },
-    }).sort({ offerExpiresAt: 1 });
+      offerExpiresAt: { $gt: now },
+    }).sort({ offerExpiresAt: 1 }).lean();
+
+    const offers = rawOffers.map((item) => ({
+      ...item,
+      offerSeconds: Math.max(1, Math.ceil((new Date(item.offerExpiresAt).getTime() - now.getTime()) / 1000)),
+    }));
 
     return ok(res, { offers });
   } catch (error) {

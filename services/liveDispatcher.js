@@ -4,15 +4,12 @@ const LiveAgent = require('../models/LiveAgent');
 const LiveRequest = require('../models/LiveRequest');
 const LiveOffer = require('../models/LiveOffer');
 const LiveRequestEvent = require('../models/LiveRequestEvent');
-const {
-  emitToLiveAgent,
-  emitToLiveStudent,
-  emitToLiveAdmin,
-} = require('./liveSocketHub');
-
 const STATUS = LiveRequest.STATUS;
-const OFFER_MS = Number(process.env.LIVE_OFFER_SECONDS || 10) * 1000;
-const HEARTBEAT_SECONDS = Number(process.env.AGENT_HEARTBEAT_SECONDS || 35);
+// No aggressive countdown pressure on agents; offer rotates internally after 60s if unaccepted,
+// while overall wait timeout is 2 minutes (120s) before advising the student to book a slot.
+const OFFER_MS = Number(process.env.LIVE_OFFER_SECONDS || 60) * 1000;
+const WAIT_TIMEOUT_MS = Number(process.env.LIVE_WAIT_TIMEOUT_SECONDS || 120) * 1000;
+const HEARTBEAT_SECONDS = Number(process.env.AGENT_HEARTBEAT_SECONDS || 90);
 
 function nowDate() {
   return new Date();
@@ -97,25 +94,31 @@ async function syncFirestoreLiveRequest(request, updates = {}) {
 }
 
 async function upsertFirestoreOtherStudent(request, agent, applicationNumber = null) {
-  if (!request?.firebaseRequestId || !admin.apps?.length) return null;
+  const liveKey = String(request?.firebaseRequestId || request?._id || '').trim();
+  if (!liveKey || !admin.apps?.length) return null;
 
   try {
     const db = admin.firestore();
     const col = db.collection('Other_Students');
 
-    const existing = await col.where('liveRequestId', '==', request.firebaseRequestId).limit(1).get();
+    const existing = await col.where('liveRequestId', '==', liveKey).limit(1).get();
     const payload = {
       fullName: request.name,
       mobile: request.mobile,
       exam: request.exam,
+      examId: request.examId || '',
+      category: request.category || 'General',
       institute: 'Online Student (Website)',
-      category: 'General',
       status: request.status,
-      paymentStatus: 'Due',
+      paymentStatus: request.paymentStatus || 'Due',
+      paymentAmount: request.paymentAmount || '',
+      paymentId: request.paymentId || '',
+      formFeePaise: Number(request.formFeePaise || 0),
+      fillupChargePaise: Number(request.fillupChargePaise || 0),
       photoDelivered: false,
       confirmationDelivered: false,
       assignedTo: agent?.name || request.acceptedAgentName || 'Edufills Expert',
-      liveRequestId: request.firebaseRequestId,
+      liveRequestId: liveKey,
       backendRequestId: String(request._id),
       userId: request.firebaseUserId || request.userId || null,
       userEmail: request.userEmail || '',
@@ -265,6 +268,11 @@ async function routeRequestToNextAgent(requestId, options = {}) {
   }
 
   request.status = STATUS.SEARCHING;
+  if (options.resetSkippedIfWaiting) {
+    request.skippedAgentIds = [];
+    request.skippedEmployeeIds = [];
+    request.skippedAgentNames = [];
+  }
   Object.assign(request, clearOfferPayload({
     noAgentAvailable: false,
     routingStatus: 'routing',
@@ -291,7 +299,6 @@ async function routeRequestToNextAgent(requestId, options = {}) {
     });
 
     await logEvent(request, 'NO_AGENT_AVAILABLE', { reason });
-    emitToLiveAdmin('live:no_agent_available', { requestId: request._id, firebaseRequestId: request.firebaseRequestId });
     return request;
   }
 
@@ -352,31 +359,6 @@ async function routeRequestToNextAgent(requestId, options = {}) {
 
   await logEvent(routed, 'OFFER_SENT', { reason, expiresAt: routed.offerExpiresAt }, nextAgent);
 
-  const offerData = {
-    requestId: String(routed._id),
-    firebaseRequestId: routed.firebaseRequestId,
-    name: routed.name,
-    mobile: routed.mobile,
-    exam: routed.exam,
-    documents: routed.documents,
-    vaultDocuments: routed.vaultDocuments,
-    expiresAt: routed.offerExpiresAt,
-    offerSeconds: Math.ceil((new Date(routed.offerExpiresAt).getTime() - Date.now()) / 1000),
-  };
-
-  emitToLiveAgent(nextAgent, 'live:offer_new', offerData);
-  emitToLiveAdmin('live:request_routed', {
-    requestId: String(routed._id),
-    firebaseRequestId: routed.firebaseRequestId,
-    agentId: String(nextAgent._id),
-    agentEmployeeId: nextAgent.employeeId,
-    agentName: nextAgent.name,
-  });
-  emitToLiveStudent(routed.firebaseUserId || routed.userId, 'live:request_searching', {
-    requestId: String(routed._id),
-    firebaseRequestId: routed.firebaseRequestId,
-  });
-
   return routed;
 }
 
@@ -387,12 +369,26 @@ async function acceptRequest({ requestId, firebaseRequestId, agentId, employeeId
     throw new Error('Agent is not available.');
   }
 
+  const graceDeadline = new Date(Date.now() - 3000);
   const filter = {
-    status: STATUS.OFFERED,
-    offerExpiresAt: { $gt: new Date() },
-    $or: [
-      { offerAgentId: agent._id },
-      { offerAgentEmployeeId: agent.employeeId || String(agent._id) },
+    $and: [
+      { $or: [{ acceptedAgentId: null }, { acceptedAgentId: { $exists: false } }] },
+      {
+        $or: [
+          {
+            status: STATUS.OFFERED,
+            offerExpiresAt: { $gt: graceDeadline },
+            $or: [
+              { offerAgentId: agent._id },
+              { offerAgentEmployeeId: agent.employeeId || String(agent._id) },
+            ],
+          },
+          {
+            status: STATUS.SEARCHING,
+            offerAgentId: null,
+          },
+        ],
+      },
     ],
   };
 
@@ -452,30 +448,15 @@ async function acceptRequest({ requestId, firebaseRequestId, agentId, employeeId
     completedAt: null,
   });
 
-  await upsertFirestoreOtherStudent(request, agent);
+  const otherStudentDocId = await upsertFirestoreOtherStudent(request, agent);
 
   await logEvent(request, 'REQUEST_ACCEPTED', {}, agent);
 
-  emitToLiveStudent(request.firebaseUserId || request.userId, 'live:request_accepted', {
-    requestId: String(request._id),
-    firebaseRequestId: request.firebaseRequestId,
-    agentName: agent.name,
-    agentPhone: agent.phone || '',
-    status: 'Accepted',
-  });
-
-  emitToLiveAgent(agent, 'live:request_accepted', {
-    requestId: String(request._id),
-    firebaseRequestId: request.firebaseRequestId,
-    chatRoomId: request.firebaseRequestId || String(request._id),
-  });
-
-  emitToLiveAdmin('live:request_accepted', {
-    requestId: String(request._id),
-    agentName: agent.name,
-  });
-
-  return request;
+  const responseDoc = typeof request.toObject === 'function' ? request.toObject() : { ...request };
+  if (otherStudentDocId) {
+    responseDoc.otherStudentDocId = otherStudentDocId;
+  }
+  return responseDoc;
 }
 
 async function skipRequest({ requestId, firebaseRequestId, agentId, employeeId, reason = 'manual_skip' }) {
@@ -590,47 +571,33 @@ async function completeRequest({ requestId, firebaseRequestId, agentId, employee
     throw new Error('Request not assigned to this agent or already completed.');
   }
 
-  await LiveAgent.updateOne(
-    { _id: agent._id },
-    {
-      $set: { isBusy: false, currentLiveRequestId: null, lastHeartbeatAt: nowDate() },
-      $inc: { todayCompletedCount: 1 },
-    }
-  );
+  await Promise.all([
+    LiveAgent.updateOne(
+      { _id: agent._id },
+      {
+        $set: { isBusy: false, currentLiveRequestId: null, lastHeartbeatAt: nowDate() },
+        $inc: { todayCompletedCount: 1 },
+      }
+    ),
+    syncFirestoreLiveRequest(request, {
+      status: 'Completed',
+      applicationNumber: request.applicationNumber,
+      completedAt: admin.apps?.length ? admin.firestore.FieldValue.serverTimestamp() : new Date(),
+      completedBy: agent.name,
+      completed: true,
+      isCompleted: true,
+    }),
+    upsertFirestoreOtherStudent(request, agent, request.applicationNumber),
+    logEvent(request, 'REQUEST_COMPLETED', { applicationNumber: request.applicationNumber, legacySafe }, agent),
+  ]);
 
-  await syncFirestoreLiveRequest(request, {
-    status: 'Completed',
-    applicationNumber: request.applicationNumber,
-    completedAt: admin.apps?.length ? admin.firestore.FieldValue.serverTimestamp() : new Date(),
-    completedBy: agent.name,
-    completed: true,
-    isCompleted: true,
-  });
-
-  await upsertFirestoreOtherStudent(request, agent, request.applicationNumber);
-
-  await logEvent(request, 'REQUEST_COMPLETED', { applicationNumber: request.applicationNumber, legacySafe }, agent);
-
-  emitToLiveStudent(request.firebaseUserId || request.userId, 'live:request_completed', {
-    requestId: String(request._id),
-    firebaseRequestId: request.firebaseRequestId,
-    applicationNumber: request.applicationNumber,
-    status: 'Completed',
-  });
-
-  emitToLiveAgent(agent, 'live:request_completed', {
-    requestId: String(request._id),
-    firebaseRequestId: request.firebaseRequestId,
-  });
-
-  emitToLiveAdmin('live:request_completed', {
-    requestId: String(request._id),
-    agentName: agent.name,
-  });
-
-  // Free agent: immediately route next waiting request.
-  const waiting = await LiveRequest.findOne({ status: STATUS.SEARCHING, offerAgentId: null }).sort({ createdAt: 1 });
-  if (waiting) routeRequestToNextAgent(waiting._id, { reason: 'agent_freed' }).catch(console.error);
+  // Free agent: route next waiting request asynchronously so /complete returns immediately.
+  LiveRequest.findOne({ status: STATUS.SEARCHING, offerAgentId: null })
+    .sort({ createdAt: 1 })
+    .then((waiting) => {
+      if (waiting) routeRequestToNextAgent(waiting._id, { reason: 'agent_freed', resetSkippedIfWaiting: true }).catch(() => {});
+    })
+    .catch(() => {});
 
   return request;
 }
@@ -706,20 +673,7 @@ async function unblockAgent({ agentId, employeeId, requestId = null, firebaseReq
   ).catch(() => {});
 
   const waiting = await LiveRequest.findOne({ status: STATUS.SEARCHING, offerAgentId: null }).sort({ createdAt: 1 });
-  if (waiting) routeRequestToNextAgent(waiting._id, { reason: 'agent_unblocked' }).catch(console.error);
-
-  emitToLiveAgent(agent, 'live:agent_unblocked', {
-    agentId: String(agent._id),
-    employeeId: agent.employeeId,
-    requestId,
-    firebaseRequestId,
-  });
-
-  emitToLiveAdmin('live:agent_unblocked', {
-    agentId: String(agent._id),
-    employeeId: agent.employeeId,
-    agentName: agent.name,
-  });
+  if (waiting) routeRequestToNextAgent(waiting._id, { reason: 'agent_unblocked', resetSkippedIfWaiting: true }).catch(console.error);
 
   return {
     agent: {
@@ -766,8 +720,68 @@ async function mirrorFirestoreRequest(firebaseRequestId, data = {}) {
   return existing;
 }
 
+async function expireStaleWaitTimeoutRequests() {
+  const cutoff = new Date(Date.now() - WAIT_TIMEOUT_MS);
+  const timedOut = await LiveRequest.find({
+    status: { $in: [STATUS.SEARCHING, STATUS.OFFERED] },
+    createdAt: { $lte: cutoff },
+  })
+    .sort({ createdAt: 1 })
+    .limit(50);
+
+  for (const reqDoc of timedOut) {
+    const updated = await LiveRequest.findOneAndUpdate(
+      {
+        _id: reqDoc._id,
+        status: { $in: [STATUS.SEARCHING, STATUS.OFFERED] },
+      },
+      {
+        $set: {
+          status: STATUS.BUSY_TIMEOUT || 'BusyTimeout',
+          routingStatus: 'agents_busy_timeout',
+          noAgentAvailable: true,
+          offerAgentId: null,
+          offerAgentEmployeeId: null,
+          offerAgentName: null,
+          offerStartedAt: null,
+          offerExpiresAt: null,
+          offerToken: null,
+        },
+      },
+      { returnDocument: 'after' }
+    );
+
+    if (!updated) continue;
+
+    if (reqDoc.offerAgentId) {
+      await LiveOffer.updateMany(
+        { requestId: reqDoc._id, agentId: reqDoc.offerAgentId, status: 'Sent' },
+        { $set: { status: 'Timed Out', respondedAt: nowDate(), reason: 'wait_timeout_2_minutes' } }
+      ).catch(() => {});
+      await LiveAgent.updateOne(
+        { _id: reqDoc.offerAgentId },
+        { $set: { isBusy: false, currentLiveRequestId: null } }
+      ).catch(() => {});
+    }
+
+    await syncFirestoreLiveRequest(updated, {
+      status: 'BusyTimeout',
+      routingStatus: 'agents_busy_timeout',
+      noAgentAvailable: true,
+      agentId: null,
+      agentName: null,
+    });
+
+    await logEvent(updated, 'LIVE_BUSY_TIMEOUT', { waitedMs: WAIT_TIMEOUT_MS });
+  }
+
+  return timedOut.length;
+}
+
 module.exports = {
   STATUS,
+  OFFER_MS,
+  WAIT_TIMEOUT_MS,
   routeRequestToNextAgent,
   acceptRequest,
   skipRequest,
@@ -775,4 +789,5 @@ module.exports = {
   unblockAgent,
   mirrorFirestoreRequest,
   syncFirestoreLiveRequest,
+  expireStaleWaitTimeoutRequests,
 };

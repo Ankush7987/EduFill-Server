@@ -7,6 +7,7 @@ const LIVE_REQUEST_STATUS = {
   IN_PROGRESS: 'In Progress',
   COMPLETED: 'Completed',
   CANCELLED: 'Cancelled',
+  BUSY_TIMEOUT: 'BusyTimeout',
   FAILED: 'Failed',
 };
 
@@ -22,6 +23,8 @@ const liveRequestSchema = new mongoose.Schema({
   name: { type: String, trim: true, required: true },
   mobile: { type: String, trim: true, required: true },
   exam: { type: String, trim: true, required: true, index: true },
+  examId: { type: String, trim: true, default: '' },
+  category: { type: String, trim: true, default: 'General' },
 
   documents: { type: Object, default: {} },
   vaultDocuments: { type: Object, default: {} },
@@ -57,6 +60,10 @@ const liveRequestSchema = new mongoose.Schema({
   acknowledgementUrl: { type: String, default: '', trim: true, maxlength: 1200 },
   paymentStatus: { type: String, default: '', trim: true, maxlength: 40 },
   paymentAmount: { type: String, default: '', trim: true, maxlength: 40 },
+  paymentId: { type: String, default: '', trim: true, maxlength: 120 },
+  formFeePaise: { type: Number, default: 0, min: 0 },
+  fillupChargePaise: { type: Number, default: 0, min: 0 },
+  paidAt: { type: Date, default: null },
   completedAt: { type: Date, default: null },
   completedByAgentId: { type: mongoose.Schema.Types.ObjectId, ref: 'LiveAgent', default: null },
   completedByAgentName: { type: String, default: null },

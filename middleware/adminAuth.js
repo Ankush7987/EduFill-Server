@@ -2,7 +2,7 @@
 
 const crypto = require('crypto');
 const admin = require('firebase-admin');
-const { isAdmin } = require('./firebaseAuth');
+const { isAdmin, isUnverifiedPasswordAccount } = require('./firebaseAuth');
 
 const ADMIN_EMAILS = new Set([
   'admin@edufill.com',
@@ -53,6 +53,9 @@ async function verifyAdminAccess(req, res, next) {
 
   try {
     const decoded = await admin.auth().verifyIdToken(token, true);
+    if (isUnverifiedPasswordAccount(decoded)) {
+      return res.status(403).json({ success: false, message: 'Email verification is required for admin access.' });
+    }
     const email = String(decoded.email || '').toLowerCase();
 
     if (isAdmin(decoded) || (email && ADMIN_EMAILS.has(email))) {

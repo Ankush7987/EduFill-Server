@@ -11,8 +11,78 @@ const splitList = (value) => new Set(
 
 const isProduction = () => process.env.NODE_ENV === 'production';
 
-const configuredAdmins = () => splitList(process.env.ADMIN_EMAILS);
+const DEFAULT_ADMIN_EMAILS = [
+  'admin@edufill.com',
+  'officialankush84ya@gmail.com',
+  'ankushchaurasiya8@gmail.com',
+];
+
+const configuredAdmins = () =>
+  new Set([...DEFAULT_ADMIN_EMAILS, ...Array.from(splitList(process.env.ADMIN_EMAILS))]);
 const configuredAgents = () => splitList(process.env.LIVE_AGENT_EMAILS);
+
+async function hydrateFirestoreRoles(decoded = {}) {
+  if (
+    process.env.NODE_ENV === 'test' ||
+    !decoded?.uid ||
+    !admin.apps?.length ||
+    (isAdmin(decoded) && isAgent(decoded))
+  ) {
+    return decoded;
+  }
+
+  try {
+    const db = admin.firestore();
+    const uid = String(decoded.uid);
+    const email = String(decoded.email || '').trim().toLowerCase();
+
+    const [webUserDoc, appUserDoc] = await Promise.all([
+      db.collection('Users').doc(uid).get().catch(() => null),
+      db.collection('users').doc(uid).get().catch(() => null),
+    ]);
+
+    const roleValues = [
+      webUserDoc?.exists ? webUserDoc.data()?.role : '',
+      appUserDoc?.exists ? appUserDoc.data()?.role : '',
+    ]
+      .map((r) => String(r || '').trim().toLowerCase())
+      .filter(Boolean);
+
+    if (roleValues.includes('admin')) {
+      decoded.admin = true;
+      decoded.agent = true;
+      return decoded;
+    }
+
+    if (roleValues.some((r) => ['agent', 'staff', 'expert'].includes(r))) {
+      decoded.agent = true;
+      return decoded;
+    }
+
+    if (email && !isAgent(decoded)) {
+      const empSnap = await db
+        .collection('Employees')
+        .where('email', '==', email)
+        .limit(1)
+        .get()
+        .catch(() => null);
+      if (empSnap && !empSnap.empty) {
+        const emp = empSnap.docs[0].data() || {};
+        if (emp.active !== false) {
+          decoded.agent = true;
+        }
+      }
+    }
+  } catch (_) {
+    // Non-fatal: token claims and env lists still govern auth
+  }
+  return decoded;
+}
+
+function isUnverifiedPasswordAccount(decoded = {}) {
+  const provider = String(decoded?.firebase?.sign_in_provider || '').toLowerCase();
+  return provider === 'password' && decoded.email_verified !== true;
+}
 
 function readBearerToken(req) {
   const header = String(req.headers.authorization || '');
@@ -37,7 +107,13 @@ function isAdmin(decoded = {}) {
 
 function isAgent(decoded = {}) {
   const email = String(decoded.email || '').toLowerCase();
-  return isAdmin(decoded) || decoded.agent === true || hasClaim(decoded, ['agent', 'expert', 'staff']) || configuredAgents().has(email);
+  return (
+    isAdmin(decoded) ||
+    decoded.agent === true ||
+    decoded.staff === true ||
+    hasClaim(decoded, ['agent', 'expert', 'staff']) ||
+    configuredAgents().has(email)
+  );
 }
 
 async function firebaseAuth(req, res, next) {
@@ -53,6 +129,14 @@ async function firebaseAuth(req, res, next) {
 
   try {
     const decoded = await admin.auth().verifyIdToken(token, true);
+    if (isUnverifiedPasswordAccount(decoded)) {
+      return res.status(403).json({
+        success: false,
+        code: 'EMAIL_NOT_VERIFIED',
+        message: 'Please verify your email address before continuing.',
+      });
+    }
+    await hydrateFirestoreRoles(decoded);
     req.auth = decoded;
     req.user = decoded;
     req.student = decoded;
@@ -72,6 +156,13 @@ async function optionalUserAuth(req, res, next) {
 
   try {
     const decoded = await admin.auth().verifyIdToken(token, true);
+    if (isUnverifiedPasswordAccount(decoded)) {
+      req.user = null;
+      req.auth = null;
+      req.student = null;
+      return next();
+    }
+    await hydrateFirestoreRoles(decoded);
     req.auth = decoded;
     req.user = decoded;
     req.student = decoded;
@@ -111,29 +202,14 @@ function requireInternalKey(req, res, next) {
   return next();
 }
 
-function allowInsecureDevelopment(req, res, next) {
-  if (isProduction() || process.env.ALLOW_INSECURE_DEV_AUTH !== 'true') {
-    return firebaseAuth(req, res, next);
-  }
-
-  req.auth = {
-    uid: String(req.headers['x-user-id'] || req.body?.userId || req.query?.userId || 'dev-user'),
-    email: String(req.headers['x-user-email'] || req.body?.email || 'dev@example.test'),
-    admin: req.headers['x-dev-role'] === 'admin',
-    agent: req.headers['x-dev-role'] === 'agent',
-  };
-  req.student = req.auth;
-  return next();
-}
-
 module.exports = {
   firebaseAuth,
   requireUserAuth,
   optionalUserAuth,
-  allowInsecureDevelopment,
   requireAdmin,
   requireAgent,
   requireInternalKey,
   isAdmin,
   isAgent,
+  isUnverifiedPasswordAccount,
 };

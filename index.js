@@ -13,17 +13,11 @@ const helmet      = require('helmet');
 const https       = require('https');
 const http        = require('http');
 const path        = require('path');
-const { Server }  = require('socket.io');
 require('dotenv').config();
 
 const Blog        = require('./models/Blog');
 const Exam        = require('./models/Exam');
 const ExamResult  = require('./models/ExamResult');
-const LiveChat    = require('./models/LiveChat');
-const LiveRequest = require('./models/LiveRequest');
-const LiveAgent   = require('./models/LiveAgent');
-const { isAdmin } = require('./middleware/firebaseAuth');
-const { setLiveIO }                = require('./services/liveSocketHub');
 const { startLiveOfferTimeoutJob } = require('./jobs/liveOfferTimeoutJob');
 const { startFirestoreLiveBridge } = require('./jobs/firestoreLiveBridge');
 
@@ -35,10 +29,6 @@ const IS_PROD    = NODE_ENV === 'production';
 const PORT       = Number(process.env.PORT) || 5000;
 const SITE_URL   = (process.env.SITE_URL || 'https://edufills.com').replace(/\/$/, '');
 const SERVER_URL = process.env.SERVER_URL || '';
-
-const MAX_SOCKET_MESSAGE_LENGTH   = Number(process.env.MAX_SOCKET_MESSAGE_LENGTH   || 2000);
-const MAX_SOCKET_HISTORY_MESSAGES = Number(process.env.MAX_SOCKET_HISTORY_MESSAGES || 200);
-const INITIAL_HISTORY_SIZE        = 30;
 
 // ─────────────────────────────────────────────
 // IN-PROCESS TTL CACHE
@@ -65,11 +55,9 @@ class TTLCache {
   }
 }
 
-const roomMetaCache = new TTLCache(10 * 60_000);
 const sitemapCache  = new TTLCache(60 * 60_000);
 
 setInterval(() => {
-  roomMetaCache.prune();
   sitemapCache.prune();
 }, 30 * 60_000).unref?.();
 
@@ -106,34 +94,6 @@ const safeDate = (value, fallback = new Date()) => {
     ? fallback.toISOString().split('T')[0]
     : d.toISOString().split('T')[0];
 };
-
-const normalizeSenderType = (value) => {
-  const t = sanitizeString(value, 30).toLowerCase();
-  if (['agent', 'expert', 'employee', 'staff'].includes(t)) return 'agent';
-  if (['admin', 'administrator'].includes(t))                return 'admin';
-  if (['system', 'bot'].includes(t))                         return 'system';
-  return 'student';
-};
-
-const normalizeRoomId = (value) => sanitizeString(value, 160);
-
-const resolveRoomId = (data = {}) =>
-  normalizeRoomId(
-    data.roomId            ||
-    data.chatRoomId        ||
-    data.requestId         ||
-    data.liveRequestId     ||
-    data.firebaseRequestId ||
-    data.id
-  );
-
-const buildSocketMessage = (data = {}) => ({
-  senderId:   sanitizeString(data.senderId   || data.userId      || data.studentId   || data.agentId   || data.employeeId || '', 120),
-  senderName: sanitizeString(data.senderName || data.name        || data.studentName || data.agentName || '', 80),
-  senderType: normalizeSenderType(data.senderType || data.senderRole || data.role || data.type),
-  text:       sanitizeString(data.text || data.message || data.content || '', MAX_SOCKET_MESSAGE_LENGTH),
-  timestamp:  new Date(),
-});
 
 // ─────────────────────────────────────────────
 // SEO — SITEMAP HELPER
@@ -492,8 +452,35 @@ app.use((req, res, next) => {
   next();
 });
 
+// ── Razorpay Webhook (MUST receive raw Buffer BEFORE express.json()) ────────────
+app.post(
+  '/api/payments/webhook',
+  express.raw({ type: 'application/json', limit: '1mb' }),
+  (req, res, next) => {
+    const { webhookHandler } = require('./routes/paymentRoutes');
+    const handlers = Array.isArray(webhookHandler) ? webhookHandler : [webhookHandler];
+    let idx = 0;
+    const step = (err) => {
+      if (err) return next(err);
+      const fn = handlers[idx++];
+      if (!fn) return next();
+      return fn(req, res, step);
+    };
+    return step();
+  }
+);
+
 // ── Body parsers ──────────────────────────────────────────────────────────────
-app.use(express.json({ limit: process.env.JSON_BODY_LIMIT || '10mb' }));
+app.use(
+  express.json({
+    limit: process.env.JSON_BODY_LIMIT || '10mb',
+    verify: (req, _res, buf) => {
+      if (req.originalUrl && req.originalUrl.startsWith('/api/payments/webhook')) {
+        req.rawBody = buf;
+      }
+    },
+  })
+);
 app.use(express.urlencoded({ extended: true, limit: process.env.URLENCODED_BODY_LIMIT || '2mb' }));
 
 // ── Compression ───────────────────────────────────────────────────────────────
@@ -516,354 +503,7 @@ const limiter = rateLimit({
 });
 app.use('/api/', limiter);
 
-// ─────────────────────────────────────────────
-// SOCKET.IO
-// ─────────────────────────────────────────────
-const io = new Server(server, {
-  cors:              corsOptions,
-  maxHttpBufferSize: Number(process.env.SOCKET_MAX_HTTP_BUFFER_SIZE || 1e6),
-  pingTimeout:       30_000,
-  pingInterval:      25_000,
-});
-
-setLiveIO(io);
-app.set('io', io);
-app.locals.io = io;
 app.locals.invalidateSitemap = () => sitemapCache.del('sitemap');
-
-// Auth middleware registered BEFORE connection handler
-io.use(async (socket, next) => {
-  const token = String(socket.handshake.auth?.token || '').trim();
-  if (!token || !admin.apps?.length) {
-    return next(new Error('Unauthorized socket connection.'));
-  }
-
-  try {
-    socket.data.auth = await admin.auth().verifyIdToken(token, true);
-    socket.data.liveRooms = new Map();
-    return next();
-  } catch (_) {
-    return next(new Error('Unauthorized socket connection.'));
-  }
-});
-
-// ─────────────────────────────────────────────
-// SOCKET HELPERS
-// ─────────────────────────────────────────────
-const emitMessageToRoom = (roomId, message) => {
-  const payload = { ...message, roomId };
-  io.to(roomId).emit('receive_message',  payload);
-  io.to(roomId).emit('receiveMessage',   payload);
-  io.to(roomId).emit('chat:new_message', payload);
-  io.to(roomId).emit('live:message',     payload);
-};
-
-const emitHistoryToSocket = (socket, messages = [], roomId = '') => {
-  const recent  = messages.slice(-INITIAL_HISTORY_SIZE);
-  const hasMore = messages.length > INITIAL_HISTORY_SIZE;
-
-  socket.emit('chat_history',      recent);
-  socket.emit('chatHistory',       recent);
-  socket.emit('messages',          recent);
-  socket.emit('live:chat_history', { roomId, messages: recent, hasMore });
-};
-
-const getRequestMetaForRoom = async (roomId) => {
-  const cached = roomMetaCache.get(roomId);
-  if (cached) return cached;
-
-  try {
-    const canonical  = roomId.replace(/^(live:|request:|room:|room_)/, '');
-    const isObjectId = /^[0-9a-fA-F]{24}$/.test(canonical);
-
-    const query = { $or: [{ firebaseRequestId: canonical }] };
-    if (isObjectId) query.$or.push({ _id: canonical });
-
-    const request = await LiveRequest.findOne(query).lean();
-    if (!request) return roomMetaCache.set(roomId, {});
-
-    const data = {
-      requestId:         String(request._id || ''),
-      firebaseRequestId: request.firebaseRequestId || '',
-      studentId:         request.firebaseUserId || request.userId || '',
-      agentId:           String(request.acceptedAgentId || request.offerAgentId || ''),
-      studentName:       request.name || request.studentName || 'Student',
-      agentName:         request.acceptedAgentName || request.offerAgentName || 'Expert Agent',
-    };
-    return roomMetaCache.set(roomId, data);
-  } catch (err) {
-    if (!IS_PROD) console.warn('Unable to resolve live request meta:', err.message);
-    return {};
-  }
-};
-
-const saveSocketMessage = async (roomId, rawMessage, roomMeta = {}) => {
-  const cleanRoomId = normalizeRoomId(roomId);
-  const message     = buildSocketMessage(rawMessage);
-
-  if (!cleanRoomId || !message.text) {
-    const err = Object.assign(new Error('roomId and message text are required.'), { status: 400 });
-    throw err;
-  }
-
-  const meta = { ...(await getRequestMetaForRoom(cleanRoomId)), ...roomMeta };
-
-  const update = {
-    $set: { updatedAt: new Date(), isClosed: false },
-    $setOnInsert: {
-      roomId:            cleanRoomId,
-      requestId:         meta.requestId         || rawMessage.requestId         || '',
-      firebaseRequestId: meta.firebaseRequestId || rawMessage.firebaseRequestId || '',
-      studentId:         meta.studentId         || rawMessage.studentId         || '',
-      agentId:           meta.agentId           || rawMessage.agentId           || rawMessage.employeeId || '',
-      studentName:       sanitizeString(meta.studentName || rawMessage.studentName || 'Student', 80),
-      agentName:         sanitizeString(meta.agentName   || rawMessage.agentName   || 'Expert Agent', 80),
-      messages:          [],
-    },
-    $push: {
-      messages: {
-        $each:  [message],
-        $slice: -MAX_SOCKET_HISTORY_MESSAGES,
-      },
-    },
-  };
-
-  await LiveChat.findOneAndUpdate(
-    { roomId: cleanRoomId },
-    update,
-    { upsert: true, runValidators: true, returnDocument: 'after' }
-  );
-
-  return message;
-};
-
-// ─────────────────────────────────────────────
-// SOCKET.IO AUTHORIZATION
-// ─────────────────────────────────────────────
-const findLiveRequestForSocketRoom = async (roomId) => {
-  const canonical = normalizeRoomId(roomId).replace(/^(live:|request:|room:|room_)/, '');
-  if (!canonical) return null;
-  const query = { $or: [{ firebaseRequestId: canonical }] };
-  if (/^[0-9a-fA-F]{24}$/.test(canonical)) query.$or.push({ _id: canonical });
-  return LiveRequest.findOne(query).lean();
-};
-
-const findSocketAgent = async (identity = {}) => {
-  const uid   = String(identity.uid || '');
-  const email = String(identity.email || '').toLowerCase();
-  if (!uid && !email) return null;
-  return LiveAgent.findOne({
-    $or: [
-      ...(uid   ? [{ firebaseUid: uid }] : []),
-      ...(email ? [{ email }]            : []),
-    ],
-  }).lean();
-};
-
-const authorizeSocketRoom = async (socket, roomId) => {
-  const cleanRoomId = normalizeRoomId(roomId);
-  const request     = await findLiveRequestForSocketRoom(cleanRoomId);
-  if (!request) return { ok: false, message: 'Live request not found.' };
-
-  const identity = socket.data.auth || {};
-  const uid      = String(identity.uid || '');
-
-  if (isAdmin(identity)) {
-    return {
-      ok: true,
-      request,
-      roomId: cleanRoomId,
-      role: 'admin',
-      senderId: uid,
-      senderName: sanitizeString(identity.name || identity.email || 'Administrator', 80),
-    };
-  }
-
-  if (uid && [request.firebaseUserId, request.userId].map(String).includes(uid)) {
-    return {
-      ok: true,
-      request,
-      roomId: cleanRoomId,
-      role: 'student',
-      senderId: uid,
-      senderName: sanitizeString(request.name || 'Student', 80),
-    };
-  }
-
-  const agent            = await findSocketAgent(identity);
-  const assignedAgentIds = [request.acceptedAgentId, request.offerAgentId].filter(Boolean).map(String);
-  if (agent && assignedAgentIds.includes(String(agent._id))) {
-    return {
-      ok: true,
-      request,
-      agent,
-      roomId: cleanRoomId,
-      role: 'agent',
-      senderId: String(agent._id),
-      senderName: sanitizeString(agent.name || 'Edufills Agent', 80),
-    };
-  }
-
-  return { ok: false, message: 'You do not have access to this chat.' };
-};
-
-const emitSocketError = (socket, ack, message) => {
-  const payload = { success: false, message };
-  socket.emit('chat_error', payload);
-  if (typeof ack === 'function') ack(payload);
-};
-
-// ─────────────────────────────────────────────
-// SOCKET.IO EVENT HANDLERS
-// ─────────────────────────────────────────────
-io.on('connection', (socket) => {
-  if (!IS_PROD) console.log('Socket connected:', socket.id);
-
-  const joinRoomHandler = async (data = {}, ack) => {
-    const roomId = resolveRoomId(data);
-    if (!roomId) {
-      return emitSocketError(socket, ack, 'roomId/requestId is required.');
-    }
-
-    try {
-      const access = await authorizeSocketRoom(socket, roomId);
-      if (!access.ok) return emitSocketError(socket, ack, access.message);
-
-      socket.join(access.roomId);
-      socket.data.liveRooms.set(access.roomId, access);
-      const requestMeta = await getRequestMetaForRoom(roomId);
-      const chatRoom    = await LiveChat.findOneAndUpdate(
-        { roomId: access.roomId },
-        {
-          $set: { updatedAt: new Date(), isClosed: false },
-          $setOnInsert: {
-            roomId:            access.roomId,
-            requestId:         requestMeta.requestId         || String(access.request._id),
-            firebaseRequestId: requestMeta.firebaseRequestId || access.request.firebaseRequestId || '',
-            studentId:         requestMeta.studentId         || access.request.firebaseUserId || access.request.userId || '',
-            agentId:           requestMeta.agentId           || String(access.request.acceptedAgentId || access.request.offerAgentId || ''),
-            studentName:       requestMeta.studentName       || access.request.name || 'Student',
-            agentName:         requestMeta.agentName         || access.request.acceptedAgentName || access.request.offerAgentName || 'Expert Agent',
-            messages:          [],
-          },
-        },
-        { upsert: true, runValidators: true, returnDocument: 'after' }
-      ).lean();
-
-      const messages = chatRoom?.messages || [];
-      emitHistoryToSocket(socket, messages, access.roomId);
-
-      const res = { success: true, roomId: access.roomId, messages: messages.slice(-INITIAL_HISTORY_SIZE) };
-      if (typeof ack === 'function') ack(res);
-    } catch (err) {
-      console.error('join_room error:', err.message);
-      emitSocketError(socket, ack, 'Could not join chat room.');
-    }
-  };
-
-  const sendMessageHandler = async (data = {}, ack) => {
-    const roomId = resolveRoomId(data);
-    try {
-      const access = await authorizeSocketRoom(socket, roomId);
-      if (!access.ok) return emitSocketError(socket, ack, access.message);
-
-      const messageObj = await saveSocketMessage(access.roomId, {
-        roomId:            access.roomId,
-        requestId:         String(access.request._id),
-        firebaseRequestId: access.request.firebaseRequestId || '',
-        senderId:          access.senderId,
-        senderName:        access.senderName,
-        senderType:        access.role,
-        text:              data.text || data.message || data.content || '',
-      });
-      emitMessageToRoom(access.roomId, messageObj);
-      const res = { success: true, roomId: access.roomId, message: messageObj };
-      if (typeof ack === 'function') ack(res);
-    } catch (err) {
-      console.error('send_message error:', err.message);
-      emitSocketError(socket, ack, err.status === 400 ? err.message : 'Message could not be sent.');
-    }
-  };
-
-  socket.on('load_history', async ({ roomId, skip = 0 } = {}, ack) => {
-    const cleanId = normalizeRoomId(roomId);
-    if (!cleanId) return emitSocketError(socket, ack, 'roomId/requestId is required.');
-    try {
-      const access = await authorizeSocketRoom(socket, cleanId);
-      if (!access.ok) return emitSocketError(socket, ack, access.message);
-
-      const safeSkip = Math.min(Math.max(Number(skip) || 0, 0), MAX_SOCKET_HISTORY_MESSAGES);
-      const chat     = await LiveChat.findOne({ roomId: cleanId }).select('messages').lean();
-      const all      = chat?.messages || [];
-      const page     = all.slice(Math.max(0, all.length - INITIAL_HISTORY_SIZE - safeSkip), all.length - safeSkip);
-      const payload  = { roomId: cleanId, messages: page, hasMore: (all.length - INITIAL_HISTORY_SIZE - safeSkip) > 0 };
-      socket.emit('history_page', payload);
-      if (typeof ack === 'function') ack(payload);
-    } catch (err) {
-      console.error('load_history error:', err.message);
-    }
-  });
-
-  ['join_room', 'joinRoom', 'chat:join', 'live:join_room'].forEach((e) => socket.on(e, joinRoomHandler));
-  ['send_message', 'sendMessage', 'chat:send', 'live:send_message'].forEach((e) => socket.on(e, sendMessageHandler));
-
-  socket.on('close_and_delete_chat', async (payload = {}, ack) => {
-    const roomId = resolveRoomId(payload);
-    if (!roomId) {
-      const res = { success: false, message: 'roomId/requestId is required.' };
-      if (typeof ack === 'function') ack(res);
-      return;
-    }
-
-    io.to(roomId).emit('chat_ended', {
-      roomId,
-      message: 'Form completed successfully. Chat secured & closed.',
-    });
-
-    roomMetaCache.del(roomId);
-
-    try {
-      const shouldDelete = payload.delete === true || payload.permanentDelete === true;
-      if (shouldDelete) {
-        await LiveChat.deleteOne({ roomId });
-        if (!IS_PROD) console.log(`Chat permanently deleted: ${roomId}`);
-      } else {
-        await LiveChat.updateOne(
-          { roomId },
-          { $set: { isClosed: true, closedAt: new Date(), updatedAt: new Date() } }
-        );
-        if (!IS_PROD) console.log(`Chat closed: ${roomId}`);
-      }
-      const res = { success: true, roomId, closed: true, deleted: shouldDelete };
-      if (typeof ack === 'function') ack(res);
-    } catch (err) {
-      console.error('close_chat error:', err.message);
-      const res = { success: false, message: 'Could not close chat.', error: err.message };
-      socket.emit('chat_error', res);
-      if (typeof ack === 'function') ack(res);
-    }
-  });
-
-  socket.on('live_register_student', ({ userId } = {}) => {
-    const id = sanitizeString(userId, 120);
-    if (id) socket.join(`live_student:${id}`);
-  });
-
-  socket.on('live_register_agent', ({ agentId, employeeId } = {}) => {
-    [agentId, employeeId]
-      .map((id) => sanitizeString(id, 120))
-      .filter(Boolean)
-      .forEach((id) => socket.join(`live_agent:${id}`));
-  });
-
-  socket.on('live_register_admin', () => {
-    socket.join('live_admin');
-  });
-
-  socket.on('disconnect', () => {
-    if (!IS_PROD) console.log('Socket disconnected:', socket.id);
-  });
-});
 
 // ─────────────────────────────────────────────
 // LAZY ROUTE LOADER (WITH CLEAR ERROR LOGGING)
@@ -921,6 +561,8 @@ app.use('/api/profile',       lazyRoute('./routes/profileRoutes'));
 app.use('/api/live',          lazyRoute('./routes/liveConnectRoutes'));
 app.use('/api/notifications', lazyRoute('./routes/notificationRoutes'));
 app.use('/api/remove-bg',     lazyRoute('./routes/bgRemoveRoutes'));
+app.use('/api/chat',          lazyRoute('./routes/chatRoutes'));
+app.use('/api/payments',      lazyRoute('./routes/paymentRoutes'));
 
 // ── Sitemap ───────────────────────────────────────────────────────────────────
 app.get('/sitemap.xml', async (req, res) => {
