@@ -23,6 +23,8 @@ const {
   verifyWebhookSignature,
 } = require('../services/razorpayService');
 const {
+  normalizeBookingCollection,
+  getCanonicalServiceType,
   findBookingRecord,
   syncBookingPaymentState,
 } = require('../services/bookingLookupService');
@@ -75,11 +77,18 @@ const adminRefundLimiter = rateLimit({
 
 function sanitizePaymentForStudent(doc = {}) {
   const plain = typeof doc.toObject === 'function' ? doc.toObject() : doc;
+  const canonicalCollection =
+    normalizeBookingCollection(plain.bookingCollection, plain.serviceType) ||
+    plain.bookingCollection ||
+    '';
+  const canonicalServiceType = getCanonicalServiceType(canonicalCollection, plain.serviceType);
   return {
     paymentId: plain.paymentId,
     bookingId: plain.bookingId,
-    bookingCollection: plain.bookingCollection || '',
-    serviceType: plain.serviceType,
+    bookingCollection: canonicalCollection,
+    serviceType: canonicalServiceType,
+    studentUid: plain.studentUid || plain.userId || '',
+    userId: plain.userId || plain.studentUid || '',
     examId: plain.examId || '',
     exam: plain.exam || '',
     category: plain.category || 'General',
@@ -200,6 +209,7 @@ router.post('/create-order', requireUserAuth, createOrderLimiter, async (req, re
     const booking = await findBookingRecord({
       bookingId,
       bookingCollection,
+      serviceType: requestedServiceType,
       firestore: req.app?.locals?.firestore || null,
     });
 
@@ -211,6 +221,14 @@ router.post('/create-order', requireUserAuth, createOrderLimiter, async (req, re
       return res.status(403).json({
         success: false,
         message: 'Access denied: this booking does not belong to your account.',
+      });
+    }
+
+    const bookingStatusLower = String(booking.status || '').trim().toLowerCase();
+    if (['cancelled', 'canceled', 'rejected', 'failed', 'absent', 'busytimeout'].includes(bookingStatusLower)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Cannot create a payment order for a cancelled booking.',
       });
     }
 
@@ -230,11 +248,19 @@ router.post('/create-order', requireUserAuth, createOrderLimiter, async (req, re
 
     const effectiveExamId = requestedExamId || booking.examId || '';
     const effectiveCategory = requestedCategory || booking.category || 'General';
-    const serviceType = requestedServiceType || booking.serviceType || booking.exam || 'Form Filling';
+    const canonicalServiceType = getCanonicalServiceType(
+      booking.bookingCollection,
+      requestedServiceType || booking.serviceType
+    );
+    const genericSystemTokens = new Set(['live', 'live_connect', 'live_request', 'slot', 'slot_booking', 'application', 'form']);
+    const pricingServiceLabel =
+      requestedServiceType && !genericSystemTokens.has(requestedServiceType.toLowerCase())
+        ? requestedServiceType
+        : booking.exam || booking.serviceType || 'Form Filling';
 
     const [configDoc, examDoc] = await Promise.all([
       PaymentConfig.findOne({ key: 'default' }).lean().catch(() => null),
-      findExamDocSafe({ examId: effectiveExamId, serviceType, exam: booking.exam }),
+      findExamDocSafe({ examId: effectiveExamId, serviceType: pricingServiceLabel, exam: booking.exam }),
     ]);
 
     const {
@@ -245,8 +271,8 @@ router.post('/create-order', requireUserAuth, createOrderLimiter, async (req, re
       examId: resolvedExamId,
       examTitle,
     } = resolveServerAmountPaise({
-      serviceType,
-      exam: booking.exam || serviceType,
+      serviceType: pricingServiceLabel,
+      exam: booking.exam || pricingServiceLabel,
       examId: effectiveExamId,
       category: effectiveCategory,
       examDoc,
@@ -266,7 +292,7 @@ router.post('/create-order', requireUserAuth, createOrderLimiter, async (req, re
       notes: {
         paymentId,
         bookingId: booking.bookingId,
-        serviceType,
+        serviceType: canonicalServiceType,
         category: resolvedCategory,
       },
     });
@@ -275,11 +301,12 @@ router.post('/create-order', requireUserAuth, createOrderLimiter, async (req, re
       paymentId,
       razorpayOrderId: order.id,
       studentUid: String(req.user.uid),
+      userId: String(req.user.uid),
       bookingId: booking.bookingId,
       bookingCollection: booking.bookingCollection || '',
-      serviceType,
+      serviceType: canonicalServiceType,
       examId: resolvedExamId,
-      exam: booking.exam || examTitle || serviceType,
+      exam: booking.exam || examTitle || pricingServiceLabel,
       category: resolvedCategory,
       formFeePaise,
       fillupChargePaise,

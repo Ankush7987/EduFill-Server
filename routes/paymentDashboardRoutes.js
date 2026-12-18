@@ -9,7 +9,7 @@ const Exam = require('../models/Exam');
 const Payment = require('../models/Payment');
 const PaymentConfig = require('../models/PaymentConfig');
 const CustomPaymentRequest = require('../models/CustomPaymentRequest');
-const { requireUserAuth, requireAdmin, requireAgent } = require('../middleware/firebaseAuth');
+const { requireUserAuth, requireAdmin, requireAgent, isAdmin } = require('../middleware/firebaseAuth');
 const {
   EXAM_FEE_CATEGORIES,
   resolveServerAmountPaise,
@@ -710,7 +710,7 @@ router.post('/counter-paid', requireUserAuth, requireAgent, dashboardLimiter, as
 
     const paymentId = `pay_${crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`;
     const now = new Date();
-    const actorRole = req.user.isAdmin ? 'admin' : 'staff';
+    const actorRole = isAdmin(req.user) ? 'admin' : 'staff';
     const methodLabel = source === 'counter-cash' ? 'cash' : 'upi_qr';
 
     const created = await Payment.create({

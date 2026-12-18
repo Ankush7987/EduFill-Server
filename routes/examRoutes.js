@@ -6,6 +6,7 @@ const { DISPLAY_STATUSES } = require('../models/Exam');
 const SavedExam = require('../models/SavedExam');
 const { optionalUserAuth, requireUserAuth } = require('../middleware/firebaseAuth');
 const { verifyAdminAccess } = require('../middleware/adminAuth');
+const { BoundedTtlCache, publicHeavyLimiter } = require('../middleware/securityMiddleware');
 const { handleExamNotification } = require('../services/autoNotificationService');
 
 const router = express.Router();
@@ -15,22 +16,16 @@ const MAX_LONG_TEXT = 8000;
 const MAX_URL = 1200;
 const MAX_SLUG = 220;
 const EXAM_CACHE_TTL_MS = 2 * 60 * 1000;
+const IS_PROD = process.env.NODE_ENV === 'production';
 
-const publicExamCache = new Map();
+const publicExamCache = new BoundedTtlCache({ ttlMs: EXAM_CACHE_TTL_MS, maxEntries: 300 });
 
 function getCachedExamPayload(key) {
-  const entry = publicExamCache.get(key);
-  if (!entry) return null;
-  if (Date.now() > entry.exp) {
-    publicExamCache.delete(key);
-    return null;
-  }
-  return entry.val;
+  return publicExamCache.get(key);
 }
 
 function setCachedExamPayload(key, val) {
-  publicExamCache.set(key, { val, exp: Date.now() + EXAM_CACHE_TTL_MS });
-  return val;
+  return publicExamCache.set(key, val);
 }
 
 function invalidateExamsCache() {
@@ -518,7 +513,7 @@ function setNoCacheHeaders(res) {
 }
 
 // SEO Sitemap sync feed
-router.get('/seo-sitemap-feed', async (req, res) => {
+router.get('/seo-sitemap-feed', publicHeavyLimiter, async (req, res) => {
   try {
     const domain = (process.env.SITE_URL || process.env.FRONTEND_URL || 'https://edufills.com').replace(/\/$/, '');
     const activeExams = await Exam.find({ status: 'Active', isPublished: { $ne: false } })
@@ -538,7 +533,7 @@ router.get('/seo-sitemap-feed', async (req, res) => {
       })),
     });
   } catch (error) {
-    return res.status(500).json({ success: false, message: error.message });
+    return res.status(500).json({ success: false, message: IS_PROD ? 'Failed to load sitemap feed.' : error.message });
   }
 });
 
@@ -693,7 +688,7 @@ router.post('/', verifyAdminAccess, async (req, res) => {
       exam: serialized,
     });
   } catch (error) {
-    return res.status(500).json({ success: false, message: error.message });
+    return res.status(500).json({ success: false, message: IS_PROD ? 'Failed to create exam.' : error.message });
   }
 });
 
@@ -811,7 +806,7 @@ router.put('/:idOrSlug', verifyAdminAccess, async (req, res) => {
       exam: serialized,
     });
   } catch (error) {
-    return res.status(500).json({ success: false, message: error.message });
+    return res.status(500).json({ success: false, message: IS_PROD ? 'Failed to update exam.' : error.message });
   }
 });
 
@@ -861,7 +856,7 @@ async function handleExamPatch(req, res) {
       exam: serialized,
     });
   } catch (error) {
-    return res.status(500).json({ success: false, message: error.message });
+    return res.status(500).json({ success: false, message: IS_PROD ? 'Failed to update exam.' : error.message });
   }
 }
 

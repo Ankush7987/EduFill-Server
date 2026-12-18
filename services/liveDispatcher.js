@@ -58,6 +58,16 @@ function clearOfferPayload(extra = {}) {
   };
 }
 
+function escapeRegex(value = '') {
+  return String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function isSpecificInstituteName(value = '') {
+  const trimmed = String(value || '').trim();
+  if (!trimmed) return false;
+  return !/^(online|no institute|none|other|others)$/i.test(trimmed) && !/^online\b/i.test(trimmed);
+}
+
 function hasDocs(docs = {}) {
   return Object.values(docs || {}).some(Boolean);
 }
@@ -108,7 +118,7 @@ async function upsertFirestoreOtherStudent(request, agent, applicationNumber = n
       exam: request.exam,
       examId: request.examId || '',
       category: request.category || 'General',
-      institute: 'Online Student (Website)',
+      institute: request.institute || 'Online Student (Website)',
       status: request.status,
       paymentStatus: request.paymentStatus || 'Due',
       paymentAmount: request.paymentAmount || '',
@@ -155,8 +165,16 @@ async function pickNextAgent(request) {
   const skippedMongoIds = (request.skippedAgentIds || []).map(normalId);
   const skippedEmployeeIds = (request.skippedEmployeeIds || []).map(normalId);
 
-  const query = {
-    agentType: 'online',
+  const sortOrder = {
+    assignedCount: 1,
+    todayAcceptedCount: 1,
+    lastLiveOfferAt: 1,
+    completionRate: -1,
+    avgResponseMs: 1,
+    name: 1,
+  };
+
+  const baseFilter = {
     active: true,
     isLiveOnline: true,
     liveStatus: 'online',
@@ -187,15 +205,19 @@ async function pickNextAgent(request) {
     ],
   };
 
-  return LiveAgent.findOne(query)
-    .sort({
-      assignedCount: 1,
-      todayAcceptedCount: 1,
-      lastLiveOfferAt: 1,
-      completionRate: -1,
-      avgResponseMs: 1,
-      name: 1,
-    });
+  const requestedInstitute = String(request.institute || '').trim();
+  if (isSpecificInstituteName(requestedInstitute)) {
+    const instituteAgent = await LiveAgent.findOne({
+      ...baseFilter,
+      institute: new RegExp(`^${escapeRegex(requestedInstitute)}$`, 'i'),
+    }).sort(sortOrder);
+    if (instituteAgent) return instituteAgent;
+  }
+
+  return LiveAgent.findOne({
+    ...baseFilter,
+    agentType: 'online',
+  }).sort(sortOrder);
 }
 
 async function routeRequestToNextAgent(requestId, options = {}) {
@@ -424,33 +446,32 @@ async function acceptRequest({ requestId, firebaseRequestId, agentId, employeeId
 
   if (!request) throw new Error('Offer expired or already handled.');
 
-  await LiveOffer.updateMany(
-    { requestId: request._id, agentId: agent._id, status: 'Sent' },
-    { $set: { status: 'Accepted', respondedAt: nowDate() } }
-  );
-
-  await LiveAgent.updateOne(
-    { _id: agent._id },
-    {
-      $set: { isBusy: true, currentLiveRequestId: request._id, lastHeartbeatAt: nowDate() },
-      $inc: { assignedCount: 1, todayAcceptedCount: 1 },
-    }
-  );
-
-  await syncFirestoreLiveRequest(request, {
-    status: 'Accepted',
-    agentId: agent.employeeId || String(agent._id),
-    agentName: agent.name,
-    agentPhone: agent.phone || '',
-    acceptedAt: admin.apps?.length ? admin.firestore.FieldValue.serverTimestamp() : new Date(),
-    completed: false,
-    isCompleted: false,
-    completedAt: null,
-  });
-
-  const otherStudentDocId = await upsertFirestoreOtherStudent(request, agent);
-
-  await logEvent(request, 'REQUEST_ACCEPTED', {}, agent);
+  const [, , , , otherStudentDocId] = await Promise.all([
+    LiveOffer.updateMany(
+      { requestId: request._id, agentId: agent._id, status: 'Sent' },
+      { $set: { status: 'Accepted', respondedAt: nowDate() } }
+    ),
+    LiveAgent.updateOne(
+      { _id: agent._id },
+      {
+        $set: { isBusy: true, currentLiveRequestId: request._id, lastHeartbeatAt: nowDate() },
+        $inc: { assignedCount: 1, todayAcceptedCount: 1 },
+      }
+    ),
+    syncFirestoreLiveRequest(request, {
+      status: 'Accepted',
+      agentId: agent.employeeId || String(agent._id),
+      agentName: agent.name,
+      acceptedAgentName: agent.name,
+      agentPhone: agent.phone || '',
+      acceptedAt: admin.apps?.length ? admin.firestore.FieldValue.serverTimestamp() : new Date(),
+      completed: false,
+      isCompleted: false,
+      completedAt: null,
+    }),
+    logEvent(request, 'REQUEST_ACCEPTED', {}, agent),
+    upsertFirestoreOtherStudent(request, agent),
+  ]);
 
   const responseDoc = typeof request.toObject === 'function' ? request.toObject() : { ...request };
   if (otherStudentDocId) {
@@ -790,4 +811,6 @@ module.exports = {
   mirrorFirestoreRequest,
   syncFirestoreLiveRequest,
   expireStaleWaitTimeoutRequests,
+  isSpecificInstituteName,
+  escapeRegex,
 };

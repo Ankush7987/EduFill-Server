@@ -54,6 +54,13 @@ const paymentSchema = new mongoose.Schema(
       trim: true,
       maxlength: 128,
     },
+    userId: {
+      type: String,
+      default: '',
+      index: true,
+      trim: true,
+      maxlength: 128,
+    },
     bookingId: {
       type: String,
       required: true,

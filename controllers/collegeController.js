@@ -1,9 +1,34 @@
-const pdfParseRaw = require('pdf-parse'); 
+const pdfParseRaw = require('pdf-parse');
 const fs = require('fs');
-const path = require('path');
 const College = require('../models/College');
 
 const parsePDF = typeof pdfParseRaw === 'function' ? pdfParseRaw : pdfParseRaw.default;
+const IS_PROD = process.env.NODE_ENV === 'production';
+const isObjectId = (v) => /^[0-9a-fA-F]{24}$/.test(String(v || ''));
+const escapeRegex = (v) => String(v || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const sanitizeStr = (v, max = 200) =>
+  String(v ?? '').replace(/[\u0000-\u001F\u007F]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+
+function pickCollegeFields(body = {}) {
+  const out = {};
+  if (body.name !== undefined) out.name = sanitizeStr(body.name, 220);
+  if (body.course !== undefined) out.course = sanitizeStr(body.course, 100);
+  if (body.exam !== undefined) out.exam = sanitizeStr(body.exam, 40);
+  if (body.state !== undefined) out.state = sanitizeStr(body.state, 100);
+  if (body.cutoffs && typeof body.cutoffs === 'object' && !Array.isArray(body.cutoffs)) {
+    const cutoffs = {};
+    for (const cat of ['General', 'OBC', 'EWS', 'SC', 'ST']) {
+      if (body.cutoffs[cat] !== undefined) {
+        const num = Number(body.cutoffs[cat]);
+        if (Number.isFinite(num) && num >= 0 && num <= 10_000_000) {
+          cutoffs[cat] = Math.round(num);
+        }
+      }
+    }
+    if (Object.keys(cutoffs).length) out.cutoffs = cutoffs;
+  }
+  return out;
+}
 
 // 🚀 ADVANCED CACHING: Store data in RAM for instant 0ms responses 🚀
 let cachedColleges = null; 
@@ -158,7 +183,7 @@ exports.uploadAndParsePDF = async (req, res) => {
     } catch (error) {
         console.error("🔥 ERROR:", error.message);
         if (req.file && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
-        if (!res.headersSent) res.status(500).json({ error: error.message });
+        if (!res.headersSent) res.status(500).json({ error: IS_PROD ? 'Failed to process PDF.' : error.message });
     }
 };
 
@@ -207,7 +232,7 @@ exports.getAdminData = async (req, res) => {
 
     } catch (error) {
         console.error("Admin Search Error:", error);
-        res.status(500).json({ error: error.message });
+        res.status(500).json({ error: IS_PROD ? 'Failed to search colleges.' : error.message });
     }
 };
 
@@ -220,26 +245,31 @@ exports.clearCache = async (req, res) => {
 exports.deleteCollege = async (req, res) => {
     try {
         const { id } = req.params;
-        await College.findByIdAndDelete(id);
+        if (!isObjectId(id)) return res.status(400).json({ error: 'Invalid college ID.' });
+        const deleted = await College.findByIdAndDelete(id);
+        if (!deleted) return res.status(404).json({ error: 'College not found.' });
         await refreshCache();
         res.status(200).json({ message: "College deleted successfully!" });
     } catch (error) {
         console.error("Delete Error:", error);
-        res.status(500).json({ error: error.message });
+        res.status(500).json({ error: IS_PROD ? 'Failed to delete college.' : error.message });
     }
 };
 
 // 🌟 4. MONGODB: BULK DELETE API
 exports.bulkDeleteColleges = async (req, res) => {
     try {
-        const { filter, search, exam } = req.body;
+        const exam = sanitizeStr(req.body?.exam, 40);
+        const search = sanitizeStr(req.body?.search, 120);
+        const filter = sanitizeStr(req.body?.filter, 80);
         let query = {}; 
 
         if (exam && exam !== 'All') query.exam = exam;
         if (search) {
+            const safeSearch = escapeRegex(search);
             query.$or = [
-                { name: { $regex: search, $options: 'i' } },
-                { state: { $regex: search, $options: 'i' } }
+                { name: { $regex: safeSearch, $options: 'i' } },
+                { state: { $regex: safeSearch, $options: 'i' } }
             ];
         }
         if (filter && filter !== 'All') {
@@ -257,7 +287,7 @@ exports.bulkDeleteColleges = async (req, res) => {
 
     } catch (error) {
         console.error("Bulk Delete Error:", error);
-        res.status(500).json({ error: error.message });
+        res.status(500).json({ error: IS_PROD ? 'Bulk delete failed.' : error.message });
     }
 };
 
@@ -269,9 +299,11 @@ exports.cleanDuplicates = async (req, res) => {
 // 🌟 6. MONGODB: ADD SINGLE COLLEGE MANUALLY
 exports.addCollege = async (req, res) => {
     try {
-        const newCollege = new College({ 
-            ...req.body, 
-            exam: req.body.exam || 'NEET' 
+        const fields = pickCollegeFields(req.body);
+        if (!fields.name) return res.status(400).json({ error: 'College name is required.' });
+        const newCollege = new College({
+            ...fields,
+            exam: fields.exam || 'NEET',
         }); 
         await newCollege.save();
         await refreshCache(); 
@@ -279,7 +311,7 @@ exports.addCollege = async (req, res) => {
         res.status(201).json({ message: "College added successfully!", college: newCollege });
     } catch (error) {
         console.error("Add College Error:", error);
-        res.status(500).json({ error: error.message });
+        res.status(500).json({ error: IS_PROD ? 'Failed to add college.' : error.message });
     }
 };
 
@@ -287,13 +319,17 @@ exports.addCollege = async (req, res) => {
 exports.editCollege = async (req, res) => {
     try {
         const { id } = req.params;
-        const updatedCollege = await College.findByIdAndUpdate(id, req.body, { returnDocument: 'after' });
+        if (!isObjectId(id)) return res.status(400).json({ error: 'Invalid college ID.' });
+        const fields = pickCollegeFields(req.body);
+        if (Object.keys(fields).length === 0) return res.status(400).json({ error: 'No valid college fields provided.' });
+        const updatedCollege = await College.findByIdAndUpdate(id, { $set: fields }, { returnDocument: 'after', runValidators: true });
+        if (!updatedCollege) return res.status(404).json({ error: 'College not found.' });
         await refreshCache();
         
         res.status(200).json({ message: "College updated successfully!", college: updatedCollege });
     } catch (error) {
         console.error("Edit College Error:", error);
-        res.status(500).json({ error: error.message });
+        res.status(500).json({ error: IS_PROD ? 'Failed to update college.' : error.message });
     }
 };
 
@@ -333,6 +369,6 @@ exports.bulkAddColleges = async (req, res) => {
 
     } catch (error) {
         console.error("Bulk Add Error:", error);
-        res.status(500).json({ error: error.message });
+        res.status(500).json({ error: IS_PROD ? 'Bulk import failed.' : error.message });
     }
 };

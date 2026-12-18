@@ -6,27 +6,22 @@ const { RESULT_CATEGORIES, RESULT_STATUSES } = require('../models/ExamResult');
 const SavedResult = require('../models/SavedResult');
 const { optionalUserAuth, requireUserAuth } = require('../middleware/firebaseAuth');
 const { verifyAdminAccess } = require('../middleware/adminAuth');
+const { BoundedTtlCache } = require('../middleware/securityMiddleware');
 const { handleResultNotification } = require('../services/autoNotificationService');
 
 const publicRouter = express.Router();
 const adminRouter = express.Router();
 
 const CACHE_TTL_MS = 3 * 60 * 1000;
-const publicCache = new Map();
+const IS_PROD = process.env.NODE_ENV === 'production';
+const publicCache = new BoundedTtlCache({ ttlMs: CACHE_TTL_MS, maxEntries: 300 });
 
 function getCached(key) {
-  const entry = publicCache.get(key);
-  if (!entry) return null;
-  if (Date.now() > entry.exp) {
-    publicCache.delete(key);
-    return null;
-  }
-  return entry.val;
+  return publicCache.get(key);
 }
 
 function setCached(key, val) {
-  publicCache.set(key, { val, exp: Date.now() + CACHE_TTL_MS });
-  return val;
+  return publicCache.set(key, val);
 }
 
 function invalidateResultsCache() {
@@ -495,7 +490,7 @@ adminRouter.post('/', async (req, res) => {
 
     return res.status(201).json({ success: true, message: 'Exam result created.', result: created });
   } catch (error) {
-    return res.status(500).json({ success: false, message: error.message || 'Failed to create exam result.' });
+    return res.status(500).json({ success: false, message: IS_PROD ? 'Failed to create exam result.' : (error.message || 'Failed to create exam result.') });
   }
 });
 
@@ -541,7 +536,7 @@ adminRouter.put('/:id', async (req, res) => {
 
     return res.status(200).json({ success: true, message: 'Exam result updated.', result: updated });
   } catch (error) {
-    return res.status(500).json({ success: false, message: error.message || 'Failed to update exam result.' });
+    return res.status(500).json({ success: false, message: IS_PROD ? 'Failed to update exam result.' : (error.message || 'Failed to update exam result.') });
   }
 });
 

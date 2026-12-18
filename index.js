@@ -8,12 +8,20 @@ const cors        = require('cors');
 const admin       = require('firebase-admin');
 const mongoose    = require('mongoose');
 const compression = require('compression');
-const rateLimit   = require('express-rate-limit');
 const helmet      = require('helmet');
 const https       = require('https');
 const http        = require('http');
 const path        = require('path');
 require('dotenv').config();
+
+const {
+  sanitizeRequestInputs,
+  createInflightGuard,
+  burstLimiter,
+  globalApiLimiter,
+  adminAuthFailureLimiter,
+  publicHeavyLimiter,
+} = require('./middleware/securityMiddleware');
 
 const Blog        = require('./models/Blog');
 const Exam        = require('./models/Exam');
@@ -359,8 +367,17 @@ mongoose.connection.on('error', (err) => {
 const app    = express();
 const server = http.createServer(app);
 
+// Slowloris & connection-flood socket hardening
+server.requestTimeout      = Number(process.env.SERVER_REQUEST_TIMEOUT_MS || 30_000);
+server.headersTimeout      = Number(process.env.SERVER_HEADERS_TIMEOUT_MS || 15_000);
+server.keepAliveTimeout    = Number(process.env.SERVER_KEEPALIVE_TIMEOUT_MS || 65_000);
+server.maxRequestsPerSocket = Number(process.env.SERVER_MAX_REQ_PER_SOCKET || 100);
+
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
+
+// Backpressure / concurrency guard before body parsing or DB work
+app.use(createInflightGuard());
 
 // ── CORS (Mounted FIRST so OPTIONS preflight never fails or redirects) ────────
 const defaultAllowedOrigins = [
@@ -391,7 +408,7 @@ const isAllowedOrigin = (origin) => {
   if (/^http:\/\/(localhost|127\.0\.0\.1):\d+$/i.test(o)) return true;
   if (
     process.env.ALLOW_VERCEL_PREVIEWS !== 'false' &&
-    /^https:\/\/([a-z0-9-]+\.)?vercel\.app$/i.test(o)
+    /^https:\/\/(aapki-website|edufill[a-z0-9-]*)(-[a-z0-9-]+)?\.vercel\.app$/i.test(o)
   ) return true;
   return false;
 };
@@ -470,10 +487,12 @@ app.post(
   }
 );
 
-// ── Body parsers ──────────────────────────────────────────────────────────────
+// ── Body parsers (tight global 512kb default; larger limits only where required) ─
+app.use('/api/remove-bg', express.json({ limit: process.env.REMOVE_BG_BODY_LIMIT || '10mb' }));
+app.use(['/api/blogs', '/api/exams', '/api/colleges'], express.json({ limit: '2mb' }));
 app.use(
   express.json({
-    limit: process.env.JSON_BODY_LIMIT || '10mb',
+    limit: process.env.JSON_BODY_LIMIT || '512kb',
     verify: (req, _res, buf) => {
       if (req.originalUrl && req.originalUrl.startsWith('/api/payments/webhook')) {
         req.rawBody = buf;
@@ -481,7 +500,8 @@ app.use(
     },
   })
 );
-app.use(express.urlencoded({ extended: true, limit: process.env.URLENCODED_BODY_LIMIT || '2mb' }));
+app.use(express.urlencoded({ extended: true, limit: process.env.URLENCODED_BODY_LIMIT || '512kb' }));
+app.use(sanitizeRequestInputs);
 
 // ── Compression ───────────────────────────────────────────────────────────────
 app.use(compression({
@@ -492,16 +512,11 @@ app.use(compression({
   },
 }));
 
-// ── Rate limiter ──────────────────────────────────────────────────────────────
-const limiter = rateLimit({
-  windowMs:        15 * 60_000,
-  max:             Number(process.env.API_RATE_LIMIT_MAX || 500),
-  standardHeaders: true,
-  legacyHeaders:   false,
-  skip:            (req) => req.method === 'OPTIONS',
-  message: { error: 'Too many requests. Please try again after 15 minutes.' },
-});
-app.use('/api/', limiter);
+// ── Multi-tier Rate Limiters (Burst + Window + Brute-force protection) ────────
+app.use(burstLimiter);
+app.use('/api/', globalApiLimiter);
+app.use(['/api/payments/admin', '/api/payments/dashboard'], adminAuthFailureLimiter);
+app.use(['/api/colleges/predict', '/api/colleges/dropdown'], publicHeavyLimiter);
 
 app.locals.invalidateSitemap = () => sitemapCache.del('sitemap');
 
@@ -565,7 +580,7 @@ app.use('/api/chat',          lazyRoute('./routes/chatRoutes'));
 app.use('/api/payments',      lazyRoute('./routes/paymentRoutes'));
 
 // ── Sitemap ───────────────────────────────────────────────────────────────────
-app.get('/sitemap.xml', async (req, res) => {
+app.get('/sitemap.xml', publicHeavyLimiter, async (req, res) => {
   res.setHeader('Content-Type',  'application/xml; charset=utf-8');
   res.setHeader('Cache-Control', 'public, max-age=3600, stale-while-revalidate=86400');
   res.setHeader('X-Robots-Tag',  'noindex');

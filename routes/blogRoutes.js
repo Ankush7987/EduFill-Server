@@ -31,10 +31,11 @@
 'use strict';
 
 const express = require('express');
-const crypto  = require('crypto');
 const router  = express.Router();
 
 const Blog = require('../models/Blog');
+const { verifyAdminAccess } = require('../middleware/adminAuth');
+const { publicHeavyLimiter } = require('../middleware/securityMiddleware');
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -306,56 +307,7 @@ const buildPublicListFilter = (query = {}) => {
 /**
  * Extract the Bearer token from the Authorization header.
  */
-const getBearerToken = (req) => {
-  const header = String(req.headers.authorization || '');
-  if (!header.startsWith('Bearer ')) return '';
-  return header.slice(7).trim();
-};
-
-/**
- * Middleware: verify admin token using constant-time comparison.
- * Prevents timing oracle attacks that could reveal the token length.
- *
- * Security notes:
- *   - Uses crypto.timingSafeEqual — safe against timing side-channels
- *   - Returns identical 401 JSON for both missing-token and wrong-token
- *     to prevent information leakage about which case was hit
- *   - Token must be set via environment variable; missing config returns 500
- */
-const verifyBlogAdmin = (req, res, next) => {
-  const expectedToken = String(
-    process.env.ADMIN_PANEL_TOKEN || process.env.BLOG_ADMIN_TOKEN || ''
-  ).trim();
-
-  if (!expectedToken) {
-    // Config error — do not expose detail to client
-    console.error('SECURITY: BLOG_ADMIN_TOKEN / ADMIN_PANEL_TOKEN is not set.');
-    return res.status(500).json({
-      success: false,
-      message: 'Server configuration error.',
-    });
-  }
-
-  const receivedToken = getBearerToken(req);
-
-  // Always run timingSafeEqual even when token is empty to avoid
-  // a fast-reject timing difference that reveals token absence.
-  const expected = Buffer.from(expectedToken);
-  const received = Buffer.alloc(expected.length);  // pad to same length first
-  Buffer.from(receivedToken).copy(received);
-
-  const lengthMatch = expectedToken.length === receivedToken.length;
-  const valueMatch  = crypto.timingSafeEqual(expected, received);
-
-  if (!lengthMatch || !valueMatch) {
-    return res.status(401).json({
-      success: false,
-      message: 'Unauthorized.',
-    });
-  }
-
-  next();
-};
+const verifyBlogAdmin = verifyAdminAccess;
 
 // ─── Validation ───────────────────────────────────────────────────────────────
 
@@ -400,7 +352,7 @@ const checkDuplicateSlug = async ({ slug, currentIdOrSlug = '' }) => {
  * Caching:    1-hour Cache-Control so CDN/proxies serve it cheaply.
  *             Invalidate on post publish if you have a CDN purge hook.
  */
-router.get('/sitemap.xml', async (req, res) => {
+router.get('/sitemap.xml', publicHeavyLimiter, async (req, res) => {
   try {
     const blogs = await Blog.find({ status: 'Published', noIndex: { $ne: true } })
       .select('slug updatedAt publishedAt createdAt')
@@ -556,12 +508,12 @@ router.get('/preview/:idOrSlug', verifyBlogAdmin, async (req, res) => {
  */
 router.get('/', async (req, res) => {
   try {
-    const page  = Math.max(1, Number.parseInt(req.query.page  || '1',  10));
-    const limit = Math.min(50, Math.max(1, Number.parseInt(req.query.limit || '12', 10)));
+    const page  = Math.min(10000, Math.max(1, Number.parseInt(req.query.page  || '1',  10) || 1));
+    const limit = Math.min(50, Math.max(1, Number.parseInt(req.query.limit || '12', 10) || 12));
     const skip  = (page - 1) * limit;
 
     const filter = buildPublicListFilter(req.query);
-    const hasTextSearch = Boolean(req.query.search?.trim());
+    const hasTextSearch = Boolean(sanitizeString(req.query.search, 100));
 
     // When text search is active, sort by relevance score first.
     const sort = hasTextSearch

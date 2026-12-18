@@ -186,6 +186,12 @@ const PaymentConfigMock = {
 };
 
 const bookingLookupMock = {
+  normalizeBookingCollection(rawCollection = '') {
+    return String(rawCollection || '').trim();
+  },
+  getCanonicalServiceType(_col, explicit = '') {
+    return String(explicit || 'Form Filling').trim();
+  },
   async findBookingRecord({ bookingId }) {
     return bookingsMap.get(String(bookingId)) || null;
   },

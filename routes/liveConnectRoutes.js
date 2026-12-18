@@ -20,6 +20,7 @@ const {
   isAdmin,
 } = require('../middleware/firebaseAuth');
 const { verifyAdminAccess } = require('../middleware/adminAuth');
+const { studentWriteLimiter } = require('../middleware/securityMiddleware');
 const {
   routeRequestToNextAgent,
   acceptRequest,
@@ -28,6 +29,7 @@ const {
   unblockAgent,
   mirrorFirestoreRequest,
   STATUS,
+  isSpecificInstituteName,
 } = require('../services/liveDispatcher');
 
 const router = express.Router();
@@ -46,14 +48,120 @@ function hasDocs(docs = {}) {
   return Object.values(docs || {}).some(Boolean);
 }
 
+function normalizeExamMatchKey(value = '') {
+  return String(value || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function isSameExamMatch(record = {}, { examId = '', exam = '' } = {}) {
+  const targetId = sanitizeString(examId, 120);
+  const recId = sanitizeString(record?.examId, 120);
+  if (targetId && recId && targetId === recId) return true;
+  const targetKey = normalizeExamMatchKey(exam);
+  const recKey = normalizeExamMatchKey(record?.exam || record?.formType || record?.examName);
+  return Boolean(targetKey && recKey && targetKey === recKey);
+}
+
+const ACTIVE_SLOT_STATUSES = new Set(['Pending', 'Confirmed', 'Arrived', 'In Progress']);
+const ACTIVE_LIVE_STATUSES = [STATUS.SEARCHING, STATUS.OFFERED, STATUS.ACCEPTED, STATUS.IN_PROGRESS];
+
+async function findStudentActiveSameExamForm(uid, { examId = '', exam = '', includeLive = true } = {}) {
+  const cleanUid = String(uid || '').trim();
+  if (!cleanUid) return null;
+
+  if (admin.apps?.length) {
+    try {
+      const db = admin.firestore();
+      const snap = await db.collection('Slot_Bookings').where('userId', '==', cleanUid).get();
+      for (const d of snap.docs) {
+        const data = d.data() || {};
+        const status = String(data.status || 'Pending').trim();
+        if (!ACTIVE_SLOT_STATUSES.has(status)) continue;
+        if (isSameExamMatch(data, { examId, exam })) {
+          return {
+            id: d.id,
+            bookingId: data.bookingId || d.id,
+            bookingCollection: 'Slot_Bookings',
+            serviceType: 'slot',
+            exam: data.formType || data.exam || exam,
+            examId: data.examId || '',
+            category: data.category || 'General',
+            institute: data.institute || '',
+            status,
+            tokenNumber: data.tokenNumber || '',
+            assignedTo: data.assignedTo || data.assignedAgentName || '',
+            selectedDate: data.selectedDate || data.slotDate || '',
+            selectedSlot: data.selectedSlot || data.slotTime || '',
+            paymentStatus: data.paymentStatus || 'Pending',
+            applicationNumber: data.applicationNumber || '',
+            remarks: data.officialRemarks || '',
+            createdAt: data.createdAt?.toDate?.()?.toISOString?.() || data.createdAt || null,
+          };
+        }
+      }
+    } catch (err) {
+      console.warn('Slot active form lookup failed:', err?.message || err);
+    }
+  }
+
+  if (includeLive) {
+    const activeLive = await LiveRequest.find({
+      $or: [{ firebaseUserId: cleanUid }, { userId: cleanUid }],
+      status: { $in: ACTIVE_LIVE_STATUSES },
+    }).sort({ createdAt: -1 }).limit(10);
+
+    for (const r of activeLive) {
+      const obj = typeof r?.toObject === 'function' ? r.toObject() : r;
+      if (isSameExamMatch(obj, { examId, exam })) {
+        return {
+          id: String(obj._id),
+          bookingId: String(obj._id),
+          bookingCollection: 'LiveRequest',
+          serviceType: 'live',
+          exam: obj.exam || exam,
+          examId: obj.examId || '',
+          category: obj.category || 'General',
+          institute: obj.institute || '',
+          status: obj.status || STATUS.SEARCHING,
+          tokenNumber: '',
+          assignedTo: obj.acceptedAgentName || obj.agentName || '',
+          selectedDate: '',
+          selectedSlot: '',
+          paymentStatus: obj.paymentStatus || 'Due',
+          applicationNumber: obj.applicationNumber || '',
+          remarks: obj.officialRemarks || '',
+          createdAt: obj.createdAt || null,
+        };
+      }
+    }
+  }
+
+  return null;
+}
+
+function serializeLiveRequestForStudent(rawRequest) {
+  const plain = typeof rawRequest?.toObject === 'function' ? rawRequest.toObject() : { ...rawRequest };
+  return {
+    ...plain,
+    agentName: plain.acceptedAgentName || plain.agentName || plain.completedByAgentName || '',
+    assignedTo: plain.acceptedAgentName || plain.assignedTo || '',
+    bookingCollection: 'LiveRequest',
+    serviceType: 'live',
+  };
+}
+
 router.get('/health', (req, res) => ok(res, { message: 'Edufills Live API is working', time: new Date().toISOString() }));
 
 const agentLoginLimiter = rateLimit({
   windowMs: 15 * 60_000,
-  max: Number(process.env.AGENT_LOGIN_RATE_LIMIT || 30),
+  max: Number(process.env.AGENT_LOGIN_RATE_LIMIT || 20),
   standardHeaders: true,
   legacyHeaders: false,
-  message: { success: false, message: 'Too many agent login attempts. Please wait a few minutes.' },
+  skip: () => process.env.NODE_ENV === 'test',
+  skipSuccessfulRequests: true,
+  message: { success: false, message: 'Too many failed agent login attempts. Please wait a few minutes.' },
 });
 
 function sanitizeString(value, maxLength = 500) {
@@ -94,29 +202,121 @@ async function requireAgentOwnership(req, res, next) {
   }
 }
 
+async function loadActiveInstitutesInfo() {
+  const byKey = new Map();
+  const upsert = (rawName, patch = {}) => {
+    const clean = sanitizeString(rawName, 120);
+    if (!isSpecificInstituteName(clean)) return;
+    const key = clean.toLowerCase();
+    const existing = byKey.get(key) || {
+      name: clean,
+      agentCount: 0,
+      liveAgentCount: 0,
+    };
+    existing.agentCount += Number(patch.agentCount || 0);
+    existing.liveAgentCount += Number(patch.liveAgentCount || 0);
+    byKey.set(key, existing);
+  };
+
+  const trackedEmployeeIds = new Set();
+  if (mongoose.connection.readyState === 1 || process.env.NODE_ENV === 'test') {
+    const agents = await LiveAgent.find({ active: { $ne: false } })
+      .select('employeeId institute isLiveOnline liveStatus')
+      .lean()
+      .catch(() => []);
+    for (const a of agents) {
+      if (a.employeeId) trackedEmployeeIds.add(String(a.employeeId));
+      const isLive = Boolean(a.isLiveOnline && a.liveStatus === 'online');
+      upsert(a.institute, { agentCount: 1, liveAgentCount: isLive ? 1 : 0 });
+    }
+  }
+
+  if (admin.apps?.length) {
+    const db = admin.firestore();
+    const [empSnap, campSnap] = await Promise.all([
+      db.collection('Employees').get().catch(() => ({ forEach: () => {} })),
+      db.collection('Camp_Requests').where('status', '==', 'Completed').get().catch(() => ({ forEach: () => {} })),
+    ]);
+    empSnap.forEach((d) => {
+      const emp = d.data() || {};
+      if (emp.active === false) return;
+      if (trackedEmployeeIds.has(String(d.id))) {
+        upsert(emp.institute, { agentCount: 0 });
+        return;
+      }
+      const isLive = Boolean(emp.isLiveOnline && emp.liveStatus === 'online');
+      upsert(emp.institute, { agentCount: 1, liveAgentCount: isLive ? 1 : 0 });
+    });
+    campSnap.forEach((d) => {
+      const camp = d.data() || {};
+      upsert(camp.instituteName, { agentCount: 0 });
+    });
+  }
+
+  const institutes = Array.from(byKey.values())
+    .map((item) => ({
+      name: item.name,
+      agentCount: item.agentCount,
+      hasAgents: item.agentCount > 0,
+      hasLiveAgent: item.liveAgentCount > 0,
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+  return { institutes, byKey };
+}
+
+router.get('/institutes', async (req, res) => {
+  try {
+    const { institutes } = await loadActiveInstitutesInfo();
+    return ok(res, { institutes });
+  } catch (error) {
+    return fail(res, 500, 'Unable to load institutes.', error);
+  }
+});
+
 // ===========================
 // STUDENT API
 // ===========================
 
-router.post(['/student/request', '/student/live-requests'], firebaseStudentAuth, async (req, res) => {
+router.post(['/student/request', '/student/live-requests'], firebaseStudentAuth, studentWriteLimiter, async (req, res) => {
   try {
-    const {
-      name,
-      mobile,
+    const name = sanitizeString(req.body?.name, 120);
+    const mobile = sanitizeString(req.body?.mobile, 20).replace(/\D/g, '').slice(-10);
+    const exam = sanitizeString(req.body?.exam, 200);
+    const examId = sanitizeString(req.body?.examId, 120);
+    const category = req.body?.category || 'General';
+    const institute = sanitizeString(req.body?.institute, 120);
+    const documents = req.body?.documents && typeof req.body.documents === 'object' && !Array.isArray(req.body.documents) ? req.body.documents : {};
+    const rawVault = req.body?.vaultDocuments;
+    if (!name || !/^[6-9]\d{9}$/.test(mobile) || !exam) {
+      return fail(res, 400, 'Valid name, 10-digit mobile and exam are required.');
+    }
+
+    const activeSlotSameExam = await findStudentActiveSameExamForm(req.student.uid, {
+      examId,
       exam,
-      examId = '',
-      category = 'General',
-      documents = {},
-      vaultDocuments = {},
-    } = req.body;
-    if (!name || !mobile || !exam) return fail(res, 400, 'name, mobile and exam are required.');
+      includeLive: false,
+    });
+    if (activeSlotSameExam) {
+      return res.status(409).json({
+        success: false,
+        code: 'ACTIVE_FORM_IN_PROGRESS',
+        message: `Your form for ${exam} is currently processing. Check your form status before submitting another request.`,
+        activeForm: activeSlotSameExam,
+      });
+    }
 
     const active = await LiveRequest.findOne({
       $or: [{ firebaseUserId: req.student.uid }, { userId: req.student.uid }],
       status: { $in: [STATUS.SEARCHING, STATUS.OFFERED, STATUS.ACCEPTED, STATUS.IN_PROGRESS] },
     }).sort({ createdAt: -1 });
 
-    if (active) return ok(res, { request: active, message: 'Existing active request returned.' });
+    if (active) {
+      return ok(res, {
+        request: serializeLiveRequestForStudent(active),
+        message: 'Existing active request returned.',
+      });
+    }
 
     const cleanCategory = normalizeCategoryLabel(category);
     const cleanExamId = sanitizeString(examId, 120);
@@ -141,18 +341,26 @@ router.post(['/student/request', '/student/live-requests'], firebaseStudentAuth,
       configDoc,
     });
 
-    const mergedDocs = { ...vaultDocuments, ...documents };
+    const safeVault = Array.isArray(rawVault)
+      ? rawVault.slice(0, 20)
+      : rawVault && typeof rawVault === 'object'
+        ? rawVault
+        : {};
+    const mergedDocs = Array.isArray(safeVault)
+      ? { ...documents, vaultItems: safeVault }
+      : { ...safeVault, ...documents };
 
     const request = await LiveRequest.create({
       firebaseUserId: req.student.uid,
       userId: req.student.uid,
-      userEmail: req.student.email || req.body.userEmail || '',
-      userPhone: req.body.userPhone || mobile,
+      userEmail: req.student.email || sanitizeString(req.body?.userEmail, 160) || '',
+      userPhone: sanitizeString(req.body?.userPhone, 20) || mobile,
       name,
       mobile,
       exam,
       examId: resolvedExamId || cleanExamId,
       category: cleanCategory,
+      institute,
       paymentStatus: 'Due',
       paymentAmount: String(Math.round(amountPaise / 100)),
       formFeePaise,
@@ -173,7 +381,8 @@ router.post(['/student/request', '/student/live-requests'], firebaseStudentAuth,
       return null;
     });
 
-    return res.status(201).json({ success: true, request: routed || request });
+    const rawRequest = routed || request;
+    return res.status(201).json({ success: true, request: serializeLiveRequestForStudent(rawRequest) });
   } catch (error) {
     console.error(error);
     return fail(res, 500, 'Request create failed.', error);
@@ -187,11 +396,12 @@ router.get(['/student/requests', '/student/live-requests'], firebaseStudentAuth,
     if (WAIT_TIMEOUT_MS > 0) {
       await expireStaleWaitTimeoutRequests().catch(() => {});
     }
-    const requests = await LiveRequest.find({
+    const rawRequests = await LiveRequest.find({
       $or: [{ firebaseUserId: req.student.uid }, { userId: req.student.uid }],
     })
       .sort({ createdAt: -1 })
       .limit(100);
+    const requests = rawRequests.map(serializeLiveRequestForStudent);
     return ok(res, {
       requests,
       waitTimeoutMs: WAIT_TIMEOUT_MS || 120000,
@@ -228,7 +438,7 @@ router.get('/slots/availability', async (req, res) => {
   }
 });
 
-router.post('/slots/book', firebaseStudentAuth, async (req, res) => {
+router.post('/slots/book', firebaseStudentAuth, studentWriteLimiter, async (req, res) => {
   try {
     const formType = sanitizeString(req.body?.formType || req.body?.exam, 160);
     const examId = sanitizeString(req.body?.examId, 120);
@@ -239,12 +449,27 @@ router.post('/slots/book', firebaseStudentAuth, async (req, res) => {
     const selectedDate = sanitizeString(req.body?.selectedDate, 20);
     const selectedSlot = sanitizeString(req.body?.selectedSlot, 40);
     const message = sanitizeString(req.body?.message, 500);
+    const institute = sanitizeString(req.body?.institute, 120);
 
     if (!formType || !fullName || !/^[6-9]\d{9}$/.test(phone) || !selectedDate || !selectedSlot) {
       return fail(res, 400, 'Please fill all required slot booking fields cleanly.');
     }
     if (!admin.apps?.length) {
       return fail(res, 503, 'Booking service unavailable.');
+    }
+
+    const activeSameExam = await findStudentActiveSameExamForm(req.student.uid, {
+      examId,
+      exam: formType,
+      includeLive: true,
+    });
+    if (activeSameExam) {
+      return res.status(409).json({
+        success: false,
+        code: 'ACTIVE_FORM_IN_PROGRESS',
+        message: `Your form for ${formType} is currently processing. Check your status until it is marked Filled.`,
+        activeForm: activeSameExam,
+      });
     }
 
     const db = admin.firestore();
@@ -290,11 +515,15 @@ router.post('/slots/book', firebaseStudentAuth, async (req, res) => {
       exam: formType,
       examId: resolvedExamId || examId,
       category,
+      institute: institute || 'Online',
       fullName,
       phone,
+      mobile: phone,
       email: email || null,
       selectedDate,
       selectedSlot,
+      slotDate: selectedDate,
+      slotTime: selectedSlot,
       message: message || null,
       status: 'Pending',
       source: 'Book Slot Page',
@@ -303,6 +532,7 @@ router.post('/slots/book', firebaseStudentAuth, async (req, res) => {
       formFeePaise,
       fillupChargePaise,
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      timestamp: admin.firestore.FieldValue.serverTimestamp(),
     };
 
     const ref = await db.collection('Slot_Bookings').add(docPayload);
@@ -310,6 +540,8 @@ router.post('/slots/book', firebaseStudentAuth, async (req, res) => {
       success: true,
       booking: {
         docId: ref.id,
+        bookingCollection: 'Slot_Bookings',
+        serviceType: 'slot',
         ...docPayload,
         createdAt: new Date().toISOString(),
         amountPaise,
@@ -336,9 +568,16 @@ router.get('/slots/my', firebaseStudentAuth, async (req, res) => {
         return {
           docId: d.id,
           bookingId: data.bookingId || d.id,
+          bookingCollection: 'Slot_Bookings',
+          serviceType: 'slot',
           examName: data.formType || data.exam || 'Slot Booking',
           examId: data.examId || '',
           category: data.category || 'General',
+          institute: data.institute || '',
+          tokenNumber: data.tokenNumber || '',
+          assignedTo: data.assignedTo || '',
+          assignedAgentId: data.assignedAgentId || '',
+          applicationNumber: data.applicationNumber || '',
           fullName: data.fullName || '',
           phone: data.phone || '',
           email: data.email || '',
@@ -407,10 +646,18 @@ router.get('/slots/track/:bookingId', firebaseStudentAuth, async (req, res) => {
 
 router.patch(['/student/request/:id/cancel', '/student/live-requests/:id/cancel', '/student/live-request/:id/cancel'], firebaseStudentAuth, async (req, res) => {
   try {
+    const cleanId = sanitizeString(req.params.id, 160);
+    if (!cleanId) return fail(res, 400, 'Request ID is required.');
+    const idFilter = isObjectId(cleanId)
+      ? { $or: [{ _id: cleanId }, { firebaseRequestId: cleanId }] }
+      : { firebaseRequestId: cleanId };
+
     const request = await LiveRequest.findOneAndUpdate(
       {
-        _id: req.params.id,
-        firebaseUserId: req.student.uid,
+        $and: [
+          idFilter,
+          { $or: [{ firebaseUserId: req.student.uid }, { userId: req.student.uid }] },
+        ],
         status: { $in: [STATUS.SEARCHING, STATUS.OFFERED] },
       },
       {
@@ -721,6 +968,167 @@ router.get('/agent/:agentKey/queue', firebaseAuth, requireAgent, requireAgentOwn
   }
 });
 
+// List open unassigned Slot Bookings visible to this agent
+router.get('/agent/:agentKey/slots/available', firebaseAuth, requireAgent, requireAgentOwnership, async (req, res) => {
+  try {
+    if (!admin.apps?.length) return ok(res, { bookings: [] });
+    const db = admin.firestore();
+    const [snap, instInfo] = await Promise.all([
+      db.collection('Slot_Bookings').get(),
+      loadActiveInstitutesInfo(),
+    ]);
+    const agentInstKey = sanitizeString(req.liveAgent?.institute, 120).toLowerCase();
+
+    const bookings = [];
+    snap.forEach((docSnap) => {
+      const data = docSnap.data() || {};
+      const status = String(data.status || 'Pending').trim();
+      const assigned = sanitizeString(data.assignedTo || data.assignedAgentName, 120);
+      if (assigned || !['Pending', 'Confirmed', 'Arrived'].includes(status)) return;
+
+      const slotInst = sanitizeString(data.institute, 120);
+      const slotInstKey = slotInst.toLowerCase();
+      const isSpecific = isSpecificInstituteName(slotInst);
+      const instStats = isSpecific ? instInfo.byKey.get(slotInstKey) : null;
+      const hasAgentsForSlotInst = Boolean(instStats && instStats.agentCount > 0);
+      const matchesThisAgentInst = Boolean(isSpecific && agentInstKey && slotInstKey === agentInstKey);
+
+      // If this NEET/camp institute has active agents in DB, prioritize/assign visibility to those institute agents.
+      if (hasAgentsForSlotInst && !matchesThisAgentInst) return;
+
+      bookings.push({
+        id: docSnap.id,
+        docId: docSnap.id,
+        collectionName: 'Slot_Bookings',
+        bookingId: data.bookingId || docSnap.id,
+        fullName: data.fullName || data.name || 'Student',
+        mobile: data.mobile || data.phone || '',
+        phone: data.phone || data.mobile || '',
+        email: data.email || '',
+        exam: data.exam || data.formType || 'Slot Booking',
+        examId: data.examId || '',
+        category: data.category || 'General',
+        institute: slotInst || 'Online',
+        instituteMatch: matchesThisAgentInst,
+        selectedDate: data.selectedDate || data.slotDate || '',
+        selectedSlot: data.selectedSlot || data.slotTime || '',
+        slotDate: data.slotDate || data.selectedDate || '',
+        slotTime: data.slotTime || data.selectedSlot || '',
+        message: data.message || '',
+        status,
+        paymentStatus: data.paymentStatus || 'Pending',
+        paymentAmount: data.paymentAmount || '',
+        formFeePaise: Number(data.formFeePaise || 0),
+        fillupChargePaise: Number(data.fillupChargePaise || 0),
+        paymentId: data.paymentId || '',
+        userId: data.userId || data.uid || null,
+        createdAt: data.createdAt?.toDate?.()?.toISOString?.() || data.createdAt || null,
+      });
+    });
+
+    bookings.sort((a, b) => {
+      if (Boolean(b.instituteMatch) !== Boolean(a.instituteMatch)) {
+        return Number(Boolean(b.instituteMatch)) - Number(Boolean(a.instituteMatch));
+      }
+      const dateCmp = String(a.selectedDate || '').localeCompare(String(b.selectedDate || ''));
+      if (dateCmp !== 0) return dateCmp;
+      return (Date.parse(b.createdAt || '') || 0) - (Date.parse(a.createdAt || '') || 0);
+    });
+
+    return ok(res, { bookings });
+  } catch (error) {
+    return fail(res, 500, 'Unable to load available slot bookings.', error);
+  }
+});
+
+// Atomically accept an open Slot Booking so only one agent owns it and it disappears from all others
+router.post('/agent/:agentKey/slots/:slotId/accept', firebaseAuth, requireAgent, requireAgentOwnership, async (req, res) => {
+  try {
+    const slotId = sanitizeString(req.params.slotId, 160);
+    if (!slotId) return fail(res, 400, 'Slot ID is required.');
+    if (!admin.apps?.length) return fail(res, 503, 'Booking service unavailable.');
+
+    const db = admin.firestore();
+    const slotRef = db.collection('Slot_Bookings').doc(slotId);
+    const agentEmployeeId = req.liveAgent.employeeId || String(req.liveAgent._id);
+    const agentName = req.liveAgent.name;
+
+    const applyClaim = (data = {}) => {
+      const status = String(data.status || 'Pending').trim();
+      if (['Cancelled', 'Completed', 'Absent'].includes(status)) {
+        const err = new Error('This slot booking is no longer open.');
+        err.statusCode = 409;
+        throw err;
+      }
+      const existingAssignee = sanitizeString(data.assignedTo || data.assignedAgentName, 120);
+      if (existingAssignee && existingAssignee.toLowerCase() !== agentName.toLowerCase()) {
+        const err = new Error(`Already accepted by ${existingAssignee}.`);
+        err.statusCode = 409;
+        throw err;
+      }
+      const tokenNumber = data.tokenNumber || `EDU-${Math.floor(100000 + Math.random() * 900000)}`;
+      const nextStatus = status === 'Arrived' ? 'Arrived' : 'Confirmed';
+      const acceptedAtIso = new Date().toISOString();
+      const patch = {
+        assignedTo: agentName,
+        assignedAgentId: agentEmployeeId,
+        assignedAgentName: agentName,
+        tokenNumber,
+        status: nextStatus,
+        acceptedAt: admin.firestore?.FieldValue?.serverTimestamp ? admin.firestore.FieldValue.serverTimestamp() : acceptedAtIso,
+        updatedAt: admin.firestore?.FieldValue?.serverTimestamp ? admin.firestore.FieldValue.serverTimestamp() : acceptedAtIso,
+      };
+      return {
+        patch,
+        response: {
+          ...data,
+          id: slotId,
+          docId: slotId,
+          collectionName: 'Slot_Bookings',
+          fullName: data.fullName || data.name || 'Student',
+          mobile: data.mobile || data.phone || '',
+          phone: data.phone || data.mobile || '',
+          exam: data.exam || data.formType || 'Slot Booking',
+          slotDate: data.slotDate || data.selectedDate || '',
+          slotTime: data.slotTime || data.selectedSlot || '',
+          assignedTo: agentName,
+          assignedAgentId: agentEmployeeId,
+          assignedAgentName: agentName,
+          tokenNumber,
+          status: nextStatus,
+          acceptedAt: acceptedAtIso,
+        },
+      };
+    };
+
+    let acceptedBooking;
+    if (typeof db.runTransaction === 'function') {
+      acceptedBooking = await db.runTransaction(async (tx) => {
+        const snap = await tx.get(slotRef);
+        if (!snap.exists) {
+          const err = new Error('Slot booking not found.');
+          err.statusCode = 404;
+          throw err;
+        }
+        const { patch, response } = applyClaim(snap.data() || {});
+        tx.set(slotRef, patch, { merge: true });
+        return response;
+      });
+    } else {
+      const snap = await slotRef.get();
+      if (!snap.exists) return fail(res, 404, 'Slot booking not found.');
+      const { patch, response } = applyClaim(snap.data() || {});
+      await slotRef.set(patch, { merge: true });
+      acceptedBooking = response;
+    }
+
+    return ok(res, { booking: acceptedBooking });
+  } catch (error) {
+    const code = Number(error?.statusCode) || 500;
+    return fail(res, code, error?.message || 'Unable to accept slot booking.', error);
+  }
+});
+
 router.post('/agent/:agentKey/request/:requestId/accept', firebaseAuth, requireAgent, requireAgentOwnership, async (req, res) => {
   try {
     const result = await acceptRequest({
@@ -798,7 +1206,7 @@ router.get('/admin/requests', verifyAdminAccess, async (req, res) => {
   }
 });
 
-router.post('/admin/request/:id/dispatch', firebaseAuth, requireAdmin, async (req, res) => {
+router.post('/admin/request/:id/dispatch', verifyAdminAccess, async (req, res) => {
   try {
     const result = await routeRequestToNextAgent(req.params.id, { reason: 'admin_force_dispatch', force: true });
     return ok(res, { request: result });

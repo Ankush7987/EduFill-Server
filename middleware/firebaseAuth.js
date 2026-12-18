@@ -59,7 +59,7 @@ async function hydrateFirestoreRoles(decoded = {}) {
       return decoded;
     }
 
-    if (email && !isAgent(decoded)) {
+    if (email && decoded.email_verified === true && !isAgent(decoded)) {
       const empSnap = await db
         .collection('Employees')
         .where('email', '==', email)
@@ -102,17 +102,19 @@ function hasClaim(decoded, roles) {
 
 function isAdmin(decoded = {}) {
   const email = String(decoded.email || '').toLowerCase();
-  return decoded.admin === true || hasClaim(decoded, ['admin']) || configuredAdmins().has(email);
+  const emailAllowed = Boolean(email && decoded.email_verified === true && configuredAdmins().has(email));
+  return decoded.admin === true || hasClaim(decoded, ['admin']) || emailAllowed;
 }
 
 function isAgent(decoded = {}) {
   const email = String(decoded.email || '').toLowerCase();
+  const emailAllowed = Boolean(email && decoded.email_verified === true && configuredAgents().has(email));
   return (
     isAdmin(decoded) ||
     decoded.agent === true ||
     decoded.staff === true ||
     hasClaim(decoded, ['agent', 'expert', 'staff']) ||
-    configuredAgents().has(email)
+    emailAllowed
   );
 }
 

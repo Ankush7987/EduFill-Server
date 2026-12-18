@@ -9,6 +9,7 @@ const AppNotification = require('../models/AppNotification');
 const UserNotificationRead = require('../models/UserNotificationRead');
 const UserNotificationState = require('../models/UserNotificationState');
 const { requireUserAuth } = require('../middleware/firebaseAuth');
+const { verifyAdminAccess } = require('../middleware/adminAuth');
 const {
   NOTIFICATION_CHANNEL_ID,
   fetchActivePushTokens,
@@ -17,115 +18,7 @@ const {
 
 const router = express.Router();
 
-let isAdminHelper = null;
-try {
-  ({ isAdmin: isAdminHelper } = require('../middleware/firebaseAuth'));
-} catch (_) {
-  isAdminHelper = null;
-}
-
-const ADMIN_EMAILS = [
-  'admin@edufill.com',
-  'officialankush84ya@gmail.com',
-  'ankushchaurasiya8@gmail.com',
-];
-
 const isObjectId = (val) => /^[0-9a-fA-F]{24}$/.test(String(val || ''));
-
-// Safe Firebase Admin init fallback (reuses index.js instance if already connected)
-function ensureFirebaseAdmin() {
-  if (admin.apps.length > 0) return true;
-
-  try {
-    if (process.env.FIREBASE_SERVICE_ACCOUNT) {
-      const parsed = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
-      if (parsed.private_key) {
-        parsed.private_key = parsed.private_key.replace(/\\n/g, '\n');
-      }
-      admin.initializeApp({ credential: admin.credential.cert(parsed) });
-      return true;
-    }
-
-    if (process.env.GOOGLE_APPLICATION_CREDENTIALS) {
-      const cred = require(path.resolve(process.env.GOOGLE_APPLICATION_CREDENTIALS));
-      admin.initializeApp({ credential: admin.credential.cert(cred) });
-      return true;
-    }
-
-    if (
-      process.env.FIREBASE_PROJECT_ID &&
-      process.env.FIREBASE_CLIENT_EMAIL &&
-      process.env.FIREBASE_PRIVATE_KEY
-    ) {
-      admin.initializeApp({
-        credential: admin.credential.cert({
-          projectId: process.env.FIREBASE_PROJECT_ID,
-          clientEmail: process.env.FIREBASE_CLIENT_EMAIL,
-          privateKey: process.env.FIREBASE_PRIVATE_KEY.replace(/\\n/g, '\n'),
-        }),
-      });
-      return true;
-    }
-  } catch (err) {
-    console.error('Firebase fallback init failed:', err.message);
-  }
-
-  return false;
-}
-
-// Middleware: Verify Firebase Admin Login (Preserved 100% for Admin Custom Notifications)
-async function verifyFirebaseAdmin(req, res, next) {
-  try {
-    if (!ensureFirebaseAdmin()) {
-      return res.status(503).json({
-        message: 'Firebase Admin backend par initialized nahi hai. Server .env check karein.',
-      });
-    }
-
-    const authHeader = req.headers.authorization || '';
-    if (!authHeader.startsWith('Bearer ')) {
-      return res.status(401).json({ message: 'Missing Authorization token.' });
-    }
-
-    const idToken = authHeader.split('Bearer ')[1].trim();
-    const decoded = await admin.auth().verifyIdToken(idToken, true);
-    if (
-      String(decoded?.firebase?.sign_in_provider || '').toLowerCase() === 'password' &&
-      decoded.email_verified !== true
-    ) {
-      return res.status(403).json({ message: 'Email verification required.' });
-    }
-    const email = (decoded.email || '').toLowerCase();
-
-    if (
-      ADMIN_EMAILS.includes(email) ||
-      (typeof isAdminHelper === 'function' && isAdminHelper(decoded))
-    ) {
-      req.adminUser = decoded;
-      return next();
-    }
-
-    const db = req.app.locals.firestore || admin.firestore();
-    const [webUserDoc, appUserDoc] = await Promise.all([
-      db.collection('Users').doc(decoded.uid).get(),
-      db.collection('users').doc(decoded.uid).get(),
-    ]);
-
-    const isRoleAdmin =
-      (webUserDoc.exists && webUserDoc.data()?.role === 'admin') ||
-      (appUserDoc.exists && appUserDoc.data()?.role === 'admin');
-
-    if (!isRoleAdmin) {
-      return res.status(403).json({ message: 'Admin privileges required.' });
-    }
-
-    req.adminUser = decoded;
-    return next();
-  } catch (error) {
-    console.error('Admin token verification error:', error.message);
-    return res.status(401).json({ message: 'Invalid or expired admin session.' });
-  }
-}
 
 function resolveCustomTarget(actionType, actionTarget) {
   const raw = String(actionTarget || '').trim();
@@ -287,7 +180,7 @@ router.patch('/:id/read', requireUserAuth, async (req, res) => {
 // POST /api/notifications/send
 // =========================================================
 
-router.post('/send', verifyFirebaseAdmin, async (req, res) => {
+router.post('/send', verifyAdminAccess, async (req, res) => {
   try {
     const db = req.app.locals.firestore || admin.firestore();
 

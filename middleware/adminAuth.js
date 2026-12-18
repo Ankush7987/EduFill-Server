@@ -3,6 +3,7 @@
 const crypto = require('crypto');
 const admin = require('firebase-admin');
 const { isAdmin, isUnverifiedPasswordAccount } = require('./firebaseAuth');
+const { adminAuthFailureLimiter, adminRouteLimiter } = require('./securityMiddleware');
 
 const ADMIN_EMAILS = new Set([
   'admin@edufill.com',
@@ -21,18 +22,22 @@ function readBearerToken(req) {
 
 function timingSafeMatch(a, b) {
   if (!a || !b) return false;
-  const bufA = Buffer.from(String(a));
-  const bufB = Buffer.from(String(b));
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
+  const strA = String(a);
+  const strB = String(b);
+  const bufB = Buffer.from(strB);
+  const paddedA = Buffer.alloc(bufB.length);
+  Buffer.from(strA).copy(paddedA);
+  const lenMatch = strA.length === strB.length;
+  const valMatch = crypto.timingSafeEqual(paddedA, bufB);
+  return lenMatch && valMatch;
 }
 
 /**
- * Verifies admin access via:
- * 1) Optional static ADMIN_PANEL_TOKEN / BLOG_ADMIN_TOKEN Bearer token, OR
- * 2) Firebase ID Token with custom claim / allowlisted email / Firestore Users(s).role === 'admin'.
+ * Core admin verifier:
+ * 1) Optional static ADMIN_PANEL_TOKEN / BLOG_ADMIN_TOKEN Bearer token (constant-time match), OR
+ * 2) Firebase ID Token (revocation-checked, email-verified) with admin claim / allowlist / Firestore role.
  */
-async function verifyAdminAccess(req, res, next) {
+async function verifyAdminCore(req, res, next) {
   const token = readBearerToken(req);
   if (!token) {
     return res.status(401).json({ success: false, message: 'Admin authentication token required.' });
@@ -57,14 +62,18 @@ async function verifyAdminAccess(req, res, next) {
       return res.status(403).json({ success: false, message: 'Email verification is required for admin access.' });
     }
     const email = String(decoded.email || '').toLowerCase();
+    const emailVerifiedAllowlisted = Boolean(
+      email && decoded.email_verified === true && ADMIN_EMAILS.has(email)
+    );
 
-    if (isAdmin(decoded) || (email && ADMIN_EMAILS.has(email))) {
+    if (isAdmin(decoded) || emailVerifiedAllowlisted) {
       req.auth = decoded;
+      req.user = decoded;
       req.adminUser = decoded;
       return next();
     }
 
-    const db = req.app.locals.firestore || admin.firestore();
+    const db = req.app?.locals?.firestore || admin.firestore();
     const [webUserDoc, appUserDoc] = await Promise.all([
       db.collection('Users').doc(decoded.uid).get().catch(() => null),
       db.collection('users').doc(decoded.uid).get().catch(() => null),
@@ -79,11 +88,25 @@ async function verifyAdminAccess(req, res, next) {
     }
 
     req.auth = decoded;
+    req.user = decoded;
     req.adminUser = decoded;
     return next();
   } catch (_) {
     return res.status(401).json({ success: false, message: 'Invalid or expired admin session.' });
   }
+}
+
+/**
+ * Wraps verifyAdminCore with brute-force failure throttling and admin rate limiting.
+ */
+function verifyAdminAccess(req, res, next) {
+  return adminAuthFailureLimiter(req, res, (err1) => {
+    if (err1) return next(err1);
+    return adminRouteLimiter(req, res, (err2) => {
+      if (err2) return next(err2);
+      return verifyAdminCore(req, res, next);
+    });
+  });
 }
 
 module.exports = { verifyAdminAccess };

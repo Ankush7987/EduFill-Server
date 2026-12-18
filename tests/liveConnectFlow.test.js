@@ -61,6 +61,10 @@ function matchesFilter(doc, query = {}) {
       continue;
     }
     const docVal = doc[key];
+    if (val instanceof RegExp) {
+      if (!val.test(String(docVal ?? ''))) return false;
+      continue;
+    }
     if (val && typeof val === 'object' && !(val instanceof Date)) {
       if ('$in' in val && !val.$in.includes(docVal)) return false;
       if ('$nin' in val && val.$nin.includes(docVal)) return false;
@@ -150,6 +154,7 @@ function makeArrayStoreModel(store, defaultsFn) {
         out = out.slice(0, n);
         return w;
       },
+      select() { return w; },
       populate() { return w; },
       lean() { return Promise.resolve(out.map(clone)); },
       then(res, rej) { return Promise.resolve(out.map(clone)).then(res, rej); },
@@ -275,9 +280,16 @@ function makeFirestoreCol(map) {
     where(field, op, value) {
       return makeQuery([{ field, op, value }]);
     },
+    async get() {
+      return makeQuery([]).get();
+    },
     doc(id) {
       return {
         id,
+        async get() {
+          const exists = map.has(id);
+          return { exists, id, data: () => (exists ? clone(map.get(id)) : undefined) };
+        },
         async set(payload, opts = {}) {
           const prev = opts.merge ? map.get(id) || {} : {};
           map.set(id, { ...prev, ...payload });
@@ -310,6 +322,17 @@ const firebaseAdminMock = {
         if (name === 'Live_Form_Requests') return makeFirestoreCol(firestoreLiveRequests);
         if (name === 'Slot_Bookings') return makeFirestoreCol(firestoreSlotBookings);
         return makeFirestoreCol(new Map());
+      },
+      async runTransaction(fn) {
+        const tx = {
+          async get(ref) {
+            return ref.get();
+          },
+          set(ref, payload, opts) {
+            ref.set(payload, opts);
+          },
+        };
+        return fn(tx);
       },
     }),
     { FieldValue: { serverTimestamp: () => new Date().toISOString() } }
@@ -541,6 +564,183 @@ async function runTests() {
     const timedOutDoc = timeoutPollJson.requests.find((r) => r._id === 'req-stale-timeout-test');
     assert.equal(timedOutDoc.status, 'BusyTimeout');
     console.log('PASS | Unaccepted >2m request transitioned cleanly to BusyTimeout');
+
+    // 10. Open Slot Booking visibility + Atomic Accept + Double-Accept Conflict Guard
+    TOKEN_STORE.set('agent-token-2', {
+      uid: 'uid-agent-2',
+      email: 'agent2@edufills.com',
+      email_verified: true,
+      agent: true,
+      role: 'agent',
+      employeeId: 'emp-agent-2',
+      firebase: { sign_in_provider: 'custom' },
+    });
+    firestoreEmployees.set('emp-agent-2', {
+      name: 'Agent Two',
+      pin: '1111',
+      phone: '9876543219',
+      email: 'agent2@edufills.com',
+      institute: 'Ribosome Institute',
+      active: true,
+    });
+    const sync2Res = await fetch(`${baseUrl}/agent/sync`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer agent-token-2' },
+      body: JSON.stringify({
+        employeeId: 'emp-agent-2',
+        name: 'Agent Two',
+        institute: 'Ribosome Institute',
+        isOnlineAgent: true,
+      }),
+    });
+    assert.equal(sync2Res.status, 200);
+    await fetch(`${baseUrl}/agent/emp-agent-2/live`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer agent-token-2' },
+      body: JSON.stringify({ isLiveOnline: true }),
+    });
+
+    const availSlotsRes1 = await fetch(`${baseUrl}/agent/emp-doc-1/slots/available`, {
+      headers: { Authorization: `Bearer ${agentToken}` },
+    });
+    const availSlotsJson1 = await availSlotsRes1.json();
+    assert.equal(availSlotsRes1.status, 200);
+    assert.equal(availSlotsJson1.bookings.length, 1);
+    const slotDocId = availSlotsJson1.bookings[0].id;
+
+    const acceptSlotRes1 = await fetch(`${baseUrl}/agent/emp-doc-1/slots/${slotDocId}/accept`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${agentToken}` },
+    });
+    const acceptSlotJson1 = await acceptSlotRes1.json();
+    assert.equal(acceptSlotRes1.status, 200);
+    assert.equal(acceptSlotJson1.booking.assignedTo, 'Riya Expert');
+
+    // Second agent attempting to accept the same slot booking gets 409 Conflict
+    const acceptSlotRes2 = await fetch(`${baseUrl}/agent/emp-agent-2/slots/${slotDocId}/accept`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer agent-token-2' },
+    });
+    assert.equal(acceptSlotRes2.status, 409);
+
+    // Slot no longer appears in open available slots list
+    const availSlotsResAfter = await fetch(`${baseUrl}/agent/emp-agent-2/slots/available`, {
+      headers: { Authorization: 'Bearer agent-token-2' },
+    });
+    const availSlotsJsonAfter = await availSlotsResAfter.json();
+    assert.equal(availSlotsJsonAfter.bookings.length, 0);
+
+    // Student sees assignedTo on /slots/my
+    const mySlotsAfterRes = await fetch(`${baseUrl}/slots/my`, {
+      headers: { Authorization: 'Bearer student-token-1' },
+    });
+    const mySlotsAfterJson = await mySlotsAfterRes.json();
+    assert.equal(mySlotsAfterJson.bookings[0].assignedTo, 'Riya Expert');
+    console.log('PASS | Slot Booking available queue, atomic accept, 409 guard & student assignedTo sync');
+
+    // 11. Institutes endpoint + NEET Institute agent routing priority
+    await fetch(`${baseUrl}/agent/emp-doc-1/live`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${agentToken}` },
+      body: JSON.stringify({ isLiveOnline: true }),
+    });
+    const instRes = await fetch(`${baseUrl}/institutes`);
+    const instJson = await instRes.json();
+    assert.equal(instRes.status, 200);
+    assert.ok(instJson.institutes.some((i) => i.name === 'Ribosome Institute' && i.hasLiveAgent));
+
+    // Create a fresh student token for NEET + Ribosome Institute live request
+    TOKEN_STORE.set('student-token-2', {
+      uid: 'uid-student-2',
+      email: 'student2@example.com',
+      email_verified: true,
+      firebase: { sign_in_provider: 'password' },
+    });
+    const neetReqRes = await fetch(`${baseUrl}/student/request`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer student-token-2' },
+      body: JSON.stringify({
+        name: 'Neet Aspirant',
+        mobile: '9876543210',
+        exam: 'NEET UG',
+        examId: '65f000000000000000000001',
+        category: 'General',
+        institute: 'Ribosome Institute',
+      }),
+    });
+    const neetReqJson = await neetReqRes.json();
+    assert.equal(neetReqRes.status, 201);
+    assert.equal(neetReqJson.request.institute, 'Ribosome Institute');
+    assert.equal(neetReqJson.request.offerAgentEmployeeId, 'emp-agent-2');
+    console.log('PASS | Institutes catalog & NEET Institute agent routing prioritized matching institute');
+
+    // 12. Duplicate active same-exam form guard + unlock once Filled + agentName serialization
+    // student-token-1 still has slotDocId in 'Confirmed' status for 'NEET UG'
+    const dupSlotRes = await fetch(`${baseUrl}/slots/book`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer student-token-1' },
+      body: JSON.stringify({
+        formType: 'NEET UG',
+        examId: '65f000000000000000000001',
+        category: 'SC',
+        fullName: 'Aman Verma',
+        phone: '9988776655',
+        selectedDate: '2026-12-26',
+        selectedSlot: '11:00 AM - 11:30 AM',
+      }),
+    });
+    const dupSlotJson = await dupSlotRes.json();
+    assert.equal(dupSlotRes.status, 409);
+    assert.equal(dupSlotJson.code, 'ACTIVE_FORM_IN_PROGRESS');
+    assert.ok(dupSlotJson.activeForm);
+
+    const dupLiveRes = await fetch(`${baseUrl}/student/request`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer student-token-1' },
+      body: JSON.stringify({
+        name: 'Aman Verma',
+        mobile: '9988776655',
+        exam: 'NEET UG',
+        examId: '65f000000000000000000001',
+        category: 'SC',
+      }),
+    });
+    const dupLiveJson = await dupLiveRes.json();
+    assert.equal(dupLiveRes.status, 409);
+    assert.equal(dupLiveJson.code, 'ACTIVE_FORM_IN_PROGRESS');
+
+    // Once first slot is Completed (Filled), second slot for the exact same exam succeeds with Pending payment
+    const prevSlot = firestoreSlotBookings.get(slotDocId);
+    firestoreSlotBookings.set(slotDocId, { ...prevSlot, status: 'Completed' });
+    const secondSlotRes = await fetch(`${baseUrl}/slots/book`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer student-token-1' },
+      body: JSON.stringify({
+        formType: 'NEET UG',
+        examId: '65f000000000000000000001',
+        category: 'SC',
+        fullName: 'Aman Verma',
+        phone: '9988776655',
+        selectedDate: '2026-12-26',
+        selectedSlot: '11:00 AM - 11:30 AM',
+      }),
+    });
+    const secondSlotJson = await secondSlotRes.json();
+    assert.equal(secondSlotRes.status, 201);
+    assert.equal(secondSlotJson.booking.paymentStatus, 'Pending');
+
+    // Accept neetReqJson by emp-agent-2 and verify student /student/requests gets explicit agentName
+    await fetch(`${baseUrl}/agent/emp-agent-2/request/${neetReqJson.request._id}/accept`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer agent-token-2' },
+    });
+    const stu2ListRes = await fetch(`${baseUrl}/student/requests`, {
+      headers: { Authorization: 'Bearer student-token-2' },
+    });
+    const stu2ListJson = await stu2ListRes.json();
+    assert.equal(stu2ListJson.requests[0].status, 'Accepted');
+    assert.equal(stu2ListJson.requests[0].agentName, 'Agent Two');
+    console.log('PASS | Active same-exam guard, Filled unlock, and immediate student agentName sync');
 
     console.log('\nALL_LIVE_CONNECT_TESTS_PASSED');
   } finally {

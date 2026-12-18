@@ -154,6 +154,7 @@ function buildFormTimeline(form = {}) {
 function serializeFormItem(form = {}) {
   return {
     ...form,
+    bookingCollection: 'LiveRequest',
     referenceId: form.applicationNumber || form.firebaseRequestId || String(form._id || ''),
     paymentDetails: {
       status: form.paymentStatus || (form.paymentAmount ? 'Paid' : 'Pending'),

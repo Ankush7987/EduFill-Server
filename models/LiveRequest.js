@@ -25,6 +25,7 @@ const liveRequestSchema = new mongoose.Schema({
   exam: { type: String, trim: true, required: true, index: true },
   examId: { type: String, trim: true, default: '' },
   category: { type: String, trim: true, default: 'General' },
+  institute: { type: String, trim: true, default: '', index: true },
 
   documents: { type: Object, default: {} },
   vaultDocuments: { type: Object, default: {} },
