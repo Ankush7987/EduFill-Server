@@ -444,7 +444,7 @@ function evaluateCollegePrediction(
     const avgMarks = averageCutoff.marks;
     const latestMarks = latest.closingMarks || avgMarks;
     const lowestYearMarks = Math.min(...validMarks);
-    const highestSafeBar = Math.max(avgMarks, latestMarks);
+    const highestSafeBar = Math.max(avgMarks, latestMarks) + 2;
     const targetFloor = Math.min(avgMarks, lowestYearMarks) - 12;
     const dreamFloor = targetFloor - 45;
 
@@ -465,15 +465,16 @@ function evaluateCollegePrediction(
     };
   }
 
-  // Strict Confirmed Safe + High-to-Low Rank-wise comparison:
-  // Student is Safe ONLY when rank comfortably beats BOTH 5-yr avg AND latest closing rank
+  // Safe = comfortable cushion so seat is easily secured ("asani se mil jaye")
+  // Target = best competitive colleges right around student's rank worth targeting
   if (!validRanks.length) return { included: false };
 
   const avgRank = averageCutoff.rank;
   const latestRank = latest.closingRank || avgRank;
   const widestYearRank = Math.max(...validRanks, avgRank);
 
-  const safeCeiling = latestRank > 0 ? Math.min(avgRank, latestRank) : avgRank;
+  const strictestCutoff = latestRank > 0 ? Math.min(avgRank, latestRank) : avgRank;
+  const safeCeiling = strictestCutoff <= 250 ? strictestCutoff : Math.round(strictestCutoff * 0.9);
   const targetCeiling = Math.max(widestYearRank * 1.1, avgRank + 800);
   const dreamCeiling = Math.max(widestYearRank * 1.55, avgRank + 3500);
 

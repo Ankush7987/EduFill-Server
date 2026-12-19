@@ -262,10 +262,14 @@ async function runControllerSuite() {
   assert.deepEqual(metaRes.body.cutoffFacets.citiesByState['Madhya Pradesh'], ['Indore']);
   assert.deepEqual(metaRes.body.cutoffFacets.courses, ['MBBS']);
 
-  const dirRes = await invoke(predictCtrl.getCollegeDirectory, { query: { search: 'Mahatma' } });
+  const dirRes = await invoke(predictCtrl.getCollegeDirectory, { query: { search: 'Mahatma', examName: 'NEET' } });
   assert.equal(dirRes.statusCode, 200);
   assert.equal(dirRes.body.colleges.length, 1);
   assert.equal(dirRes.body.colleges[0].course, 'MBBS');
+
+  const dirBoardRes = await invoke(predictCtrl.getCollegeDirectory, { query: { examName: '12th' } });
+  assert.equal(dirBoardRes.statusCode, 200);
+  assert.equal(dirBoardRes.body.colleges.length, 0, 'NEET college must not appear in 12th directory');
 
   const dreamFilteredRes = await invoke(predictCtrl.getPredictions, {
     body: {
@@ -276,14 +280,31 @@ async function runControllerSuite() {
       category: 'General',
       quota: 'Home State',
       dreamCollegeIds: [cutoffStore[0]._id],
-      safetyFilter: 'MyDream',
+      safetyFilter: 'Dream',
     },
   });
   assert.equal(dreamFilteredRes.statusCode, 200);
-  assert.equal(dreamFilteredRes.body.summary.myDreamCount, 1);
+  assert.equal(dreamFilteredRes.body.summary.dreamCount, 1);
   assert.equal(dreamFilteredRes.body.colleges.length, 1);
+  assert.equal(dreamFilteredRes.body.colleges[0].safetyCategory, 'Dream');
   assert.equal(dreamFilteredRes.body.colleges[0].isUserDream, true);
   assert.equal(dreamFilteredRes.body.colleges[0].dreamEligible, true);
+
+  const ineligibleDreamRes = await invoke(predictCtrl.getPredictions, {
+    body: {
+      examName: 'NEET',
+      course: 'MBBS',
+      mode: 'rank',
+      value: 9800,
+      category: 'General',
+      quota: 'Home State',
+      dreamCollegeIds: [cutoffStore[0]._id],
+      safetyFilter: 'Dream',
+    },
+  });
+  assert.equal(ineligibleDreamRes.statusCode, 200);
+  assert.equal(ineligibleDreamRes.body.summary.dreamCount, 0);
+  assert.equal(ineligibleDreamRes.body.colleges.length, 0, 'Ineligible Dream college must not be listed in Dream');
 
   // 3d. Edit & recalculate average + trend
   const targetId = cutoffStore[0]._id;

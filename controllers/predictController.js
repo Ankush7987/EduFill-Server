@@ -465,17 +465,12 @@ async function handleV2Prediction(req, res) {
     }
 
     // High-to-Low sorting:
-    // 1. Confirmed Safe first, sorted highest prestige -> lowest (best rank cutoff first / highest marks first)
-    // 2. Target borderline next, sorted closest to student's cutoff ("bilkul pass") first
-    // 3. Dream stretch colleges next
+    // 1. Target & Safe sorted highest prestige -> lowest (best cutoff rank / highest marks first)
+    //    so Target highlights the best colleges student should aim for, and Safe lists easy confirmed seats High to Low.
     const tierOrder = { Safe: 0, Target: 1, Dream: 2 };
     result.matched.sort((a, b) => {
       const tDiff = (tierOrder[a.safetyCategory] ?? 3) - (tierOrder[b.safetyCategory] ?? 3);
       if (tDiff !== 0) return tDiff;
-      if (a.safetyCategory === 'Target' || a.safetyCategory === 'Dream') {
-        const gapDiff = Math.abs(Number(a.margin || 0)) - Math.abs(Number(b.margin || 0));
-        if (gapDiff !== 0) return gapDiff;
-      }
       if (effectiveMode === 'marks') {
         return (
           Number(b.categoryAverageCutoff?.marks || 0) -
@@ -503,9 +498,9 @@ async function handleV2Prediction(req, res) {
     predictionCache.set(baseCacheKey, baseResult);
   }
 
-  // Evaluate student-selected Dream Colleges from the full DB directory:
-  // If a selected college fits the student's rank/marks ("rank ke hisab se mil jaye"),
-  // flag it cleanly as an eligible Dream College (dreamEligible: true) & include in MyDream!
+  // Dream College selection rule:
+  // If student selected Dream Colleges, evaluate them against their rank/marks (same exam only):
+  // ONLY selected colleges achievable at their rank (Safe or Target cutoff) are placed in Dream!
   let workingMatched = baseResult.matched;
   let myDreamCount = 0;
   let safeCount = baseResult.safeCount;
@@ -514,23 +509,48 @@ async function handleV2Prediction(req, res) {
 
   if (input.dreamCollegeIds.length > 0) {
     const dreamSet = new Set(input.dreamCollegeIds);
-    const enriched = workingMatched.map((c) => {
-      if (!dreamSet.has(c.id)) return c;
-      const eligible = c.safetyCategory === 'Safe' || c.safetyCategory === 'Target';
-      if (eligible) myDreamCount++;
-      return {
-        ...c,
-        isUserDream: true,
-        dreamEligible: eligible,
-      };
-    });
+    const examRegex = buildFlexibleExamRegex(input.examName);
 
-    const alreadyIncludedIds = new Set(enriched.map((c) => c.id));
-    const missingDreamIds = input.dreamCollegeIds.filter((id) => !alreadyIncludedIds.has(id));
+    // Exclude unpicked stretch-Dream colleges so Dream tab strictly reflects student's rank-qualified Dream picks
+    const withoutAutoDream = workingMatched.filter((c) => c.safetyCategory !== 'Dream' || dreamSet.has(c.id));
+    safeCount = 0;
+    targetCount = 0;
+    dreamCount = 0;
 
+    const rebuilt = [];
+    const seenIds = new Set();
+
+    for (const c of withoutAutoDream) {
+      seenIds.add(c.id);
+      if (dreamSet.has(c.id) && (!examRegex || examRegex.test(c.examName || ''))) {
+        const eligible = c.safetyCategory === 'Safe' || c.safetyCategory === 'Target';
+        if (eligible) {
+          myDreamCount++;
+          dreamCount++;
+          rebuilt.push({
+            ...c,
+            eligibleTier: c.safetyCategory,
+            safetyCategory: 'Dream',
+            isUserDream: true,
+            dreamEligible: true,
+          });
+        }
+        // Selected Dream colleges that student's rank CANNOT get are NOT kept in Dream
+        continue;
+      }
+
+      if (c.safetyCategory === 'Safe') safeCount++;
+      else if (c.safetyCategory === 'Target') targetCount++;
+      else if (c.safetyCategory === 'Dream') dreamCount++;
+      rebuilt.push(c);
+    }
+
+    const missingDreamIds = input.dreamCollegeIds.filter((id) => !seenIds.has(id));
     if (missingDreamIds.length > 0 && typeof CollegeCutoff?.find === 'function') {
       try {
-        const extraDocs = await CollegeCutoff.find({ _id: { $in: missingDreamIds } }).lean();
+        const extraQuery = { _id: { $in: missingDreamIds } };
+        if (examRegex) extraQuery.examName = examRegex;
+        const extraDocs = await CollegeCutoff.find(extraQuery).lean();
         const extraEvaluated = scoreCutoffsList(extraDocs, {
           mode: baseResult.effectiveMode,
           value: baseResult.effectiveValue,
@@ -545,11 +565,11 @@ async function handleV2Prediction(req, res) {
           const eligible = item.safetyCategory === 'Safe' || item.safetyCategory === 'Target';
           if (eligible) {
             myDreamCount++;
-            if (item.safetyCategory === 'Safe') safeCount++;
-            else if (item.safetyCategory === 'Target') targetCount++;
-            else dreamCount++;
-            enriched.push({
+            dreamCount++;
+            rebuilt.push({
               ...item,
+              eligibleTier: item.safetyCategory,
+              safetyCategory: 'Dream',
               isUserDream: true,
               dreamEligible: true,
             });
@@ -558,12 +578,29 @@ async function handleV2Prediction(req, res) {
       } catch {}
     }
 
-    workingMatched = enriched;
+    // Re-sort High to Low cleanly
+    const tierOrder = { Safe: 0, Target: 1, Dream: 2 };
+    rebuilt.sort((a, b) => {
+      const tDiff = (tierOrder[a.safetyCategory] ?? 3) - (tierOrder[b.safetyCategory] ?? 3);
+      if (tDiff !== 0) return tDiff;
+      if (baseResult.effectiveMode === 'marks') {
+        return (
+          Number(b.categoryAverageCutoff?.marks || 0) -
+          Number(a.categoryAverageCutoff?.marks || 0)
+        );
+      }
+      return (
+        (Number(a.categoryAverageCutoff?.rank) || Number.MAX_SAFE_INTEGER) -
+        (Number(b.categoryAverageCutoff?.rank) || Number.MAX_SAFE_INTEGER)
+      );
+    });
+
+    workingMatched = rebuilt;
   }
 
   let filtered = workingMatched;
   if (input.safetyFilter === 'MyDream') {
-    filtered = filtered.filter((c) => c.isUserDream && c.dreamEligible);
+    filtered = filtered.filter((c) => c.safetyCategory === 'Dream');
   } else if (input.safetyFilter !== 'All') {
     filtered = filtered.filter((c) => c.safetyCategory === input.safetyFilter);
   }
