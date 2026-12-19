@@ -1,6 +1,8 @@
 'use strict';
 
 const College = require('../models/College');
+const CollegeCutoff = require('../models/CollegeCutoff');
+const { evaluateCollegePrediction } = require('../utils/collegeCutoffAnalytics');
 
 const CATEGORIES = new Set(['General', 'OBC', 'EWS', 'SC', 'ST']);
 const CATEGORY_KEYS = ['General', 'OBC', 'EWS', 'SC', 'ST'];
@@ -41,15 +43,143 @@ const predictionCache = new BoundedTtlCache({ ttlMs: 10 * 60_000, maxEntries: 5_
 const dropdownCache = new BoundedTtlCache({ ttlMs: 10 * 60_000, maxEntries: 2_000 });
 const metaCache = new BoundedTtlCache({ ttlMs: 10 * 60_000, maxEntries: 10 });
 
-const sanitizeText = (value, maxLength = 100) => String(value ?? '')
-  .replace(/[\u0000-\u001F\u007F]/g, ' ')
-  .replace(/\s+/g, ' ')
-  .trim()
-  .slice(0, maxLength);
+const sanitizeText = (value, maxLength = 100) =>
+  String(value ?? '')
+    .replace(/[\u0000-\u001F\u007F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLength);
 
 const escapeRegex = (value) => String(value).replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&');
 const exactRegex = (value) => new RegExp('^' + escapeRegex(value) + '$', 'i');
 
+// ============================================================================
+// NEW 5-YEAR COLLEGECUTOFF PREDICTION PIPELINE (Safe / Target / Dream)
+// ============================================================================
+function isV2PredictRequest(body = {}) {
+  return (
+    body.mode === 'rank' ||
+    body.mode === 'marks' ||
+    body.examName !== undefined ||
+    body.value !== undefined ||
+    body.quota !== undefined
+  );
+}
+
+function parseV2PredictRequest(body = {}) {
+  const examName = sanitizeText(body.examName || body.exam || 'NEET', 40) || 'NEET';
+  const mode = body.mode === 'marks' ? 'marks' : 'rank';
+  const value = Number(body.value ?? body.rank);
+  const category = sanitizeText(body.category || 'General', 40) || 'General';
+  const quota = sanitizeText(body.quota || 'All Quotas', 60) || 'All Quotas';
+  const district = sanitizeText(body.district || '', 120);
+  const city = sanitizeText(body.city || '', 120);
+  const rawLimit = Number(body.limit || 100);
+  const limit = Number.isFinite(rawLimit) ? Math.min(200, Math.max(10, Math.round(rawLimit))) : 100;
+
+  if (!Number.isFinite(value) || value <= 0 || value > 10_000_000) {
+    throw Object.assign(
+      new Error(mode === 'marks' ? 'Please enter valid marks greater than 0.' : 'Please enter a valid positive rank.'),
+      { status: 400 }
+    );
+  }
+
+  return { examName, mode, value, category, quota, district, city, limit };
+}
+
+async function handleV2Prediction(req, res) {
+  const input = parseV2PredictRequest(req.body);
+  const cacheKey = `v2::${JSON.stringify(input)}`;
+  const cached = predictionCache.get(cacheKey);
+  if (cached) return res.status(200).json(cached);
+
+  const query = {};
+  if (input.examName && !/^all$/i.test(input.examName)) {
+    query.examName = exactRegex(input.examName);
+  }
+  if (input.district && !/^all(?:\s+districts?)?$/i.test(input.district)) {
+    query.district = { $regex: escapeRegex(input.district), $options: 'i' };
+  }
+  if (input.city && !/^all(?:\s+cit(?:y|ies))?$/i.test(input.city)) {
+    query.city = { $regex: escapeRegex(input.city), $options: 'i' };
+  }
+
+  const docs = await CollegeCutoff.find(query).lean();
+  const matched = [];
+  let safeCount = 0;
+  let targetCount = 0;
+  let dreamCount = 0;
+
+  for (const doc of docs) {
+    const evaluation = evaluateCollegePrediction(doc, {
+      mode: input.mode,
+      value: input.value,
+      category: input.category,
+      quota: input.quota,
+    });
+    if (!evaluation.included) continue;
+
+    if (evaluation.safetyCategory === 'Safe') safeCount++;
+    else if (evaluation.safetyCategory === 'Target') targetCount++;
+    else dreamCount++;
+
+    matched.push({
+      id: String(doc._id),
+      collegeName: doc.collegeName,
+      district: doc.district || '',
+      city: doc.city || '',
+      examName: doc.examName || input.examName,
+      officialWebsiteUrl: doc.officialWebsiteUrl,
+      yearlyCutoffs: Array.isArray(doc.yearlyCutoffs)
+        ? [...doc.yearlyCutoffs].sort((a, b) => Number(b.year || 0) - Number(a.year || 0))
+        : [],
+      matchedYearlyCutoffs: evaluation.matchedYearlyCutoffs,
+      averageCutoff: doc.averageCutoff || evaluation.categoryAverageCutoff,
+      categoryAverageCutoff: evaluation.categoryAverageCutoff,
+      latestCutoff: evaluation.latestCutoff,
+      trend: evaluation.trend,
+      safetyCategory: evaluation.safetyCategory,
+      margin: evaluation.margin,
+    });
+  }
+
+  const tierOrder = { Safe: 0, Target: 1, Dream: 2 };
+  matched.sort((a, b) => {
+    const tDiff = (tierOrder[a.safetyCategory] ?? 3) - (tierOrder[b.safetyCategory] ?? 3);
+    if (tDiff !== 0) return tDiff;
+    if (input.mode === 'marks') {
+      return Number(b.categoryAverageCutoff?.marks || 0) - Number(a.categoryAverageCutoff?.marks || 0);
+    }
+    return Number(a.categoryAverageCutoff?.rank || 0) - Number(b.categoryAverageCutoff?.rank || 0);
+  });
+
+  const sliced = matched.slice(0, input.limit);
+  const response = {
+    success: true,
+    schemaVersion: 'v2_5yr',
+    mode: input.mode,
+    examName: input.examName,
+    value: input.value,
+    category: input.category,
+    quota: input.quota,
+    totalFound: matched.length,
+    summary: {
+      totalFound: matched.length,
+      returnedCount: sliced.length,
+      safeCount,
+      targetCount,
+      dreamCount,
+    },
+    colleges: sliced,
+  };
+
+  predictionCache.set(cacheKey, response);
+  return res.status(200).json(response);
+}
+
+// ============================================================================
+// LEGACY PREDICTION HELPERS (Preserved for existing tests & legacy data)
+// ============================================================================
 function classifyInstitute(name = '', exam = 'NEET') {
   const n = String(name || '');
   if (/\bAIIMS\b/i.test(n) || /ALL INDIA INSTITUTE OF MEDICAL SCIENCES/i.test(n)) {
@@ -247,6 +377,10 @@ async function checkDreamCollege(input) {
 
 exports.getPredictions = async (req, res) => {
   try {
+    if (isV2PredictRequest(req.body)) {
+      return await handleV2Prediction(req, res);
+    }
+
     const input = parsePredictionRequest(req.body);
     const cacheKey = JSON.stringify(input);
     const cached = predictionCache.get(cacheKey);
@@ -405,29 +539,67 @@ exports.getPredictorMeta = async (_req, res) => {
         coursesByExam[key] = (row.courses || []).filter(Boolean).sort();
         statesByExam[key] = (row.states || []).filter((s) => s && s !== 'India').sort();
       }
-    } else {
-      const docs = await College.find({}).select('exam course state').sort({ name: 1 }).limit(5_000).lean();
-      const courseSets = { NEET: new Set(), '12th': new Set() };
-      const stateSets = { NEET: new Set(), '12th': new Set() };
-      for (const d of docs) {
-        if (!EXAMS.has(d.exam)) continue;
-        byExam[d.exam] += 1;
-        if (d.course) courseSets[d.exam].add(d.course);
-        if (d.state && d.state !== 'India') stateSets[d.exam].add(d.state);
-      }
-      coursesByExam.NEET = [...courseSets.NEET].sort();
-      coursesByExam['12th'] = [...courseSets['12th']].sort();
-      statesByExam.NEET = [...stateSets.NEET].sort();
-      statesByExam['12th'] = [...stateSets['12th']].sort();
     }
 
-    const totalColleges = byExam.NEET + byExam['12th'];
+    // Aggregate 5-year CollegeCutoff facets safely (returns empty facets if collection is empty or disconnected)
+    let cutoffStats = {
+      totalCollegeCutoffs: 0,
+      exams: ['NEET'],
+      categories: ['General', 'OBC', 'EWS', 'SC', 'ST'],
+      quotas: ['All India', 'Home State'],
+      districts: [],
+      cities: [],
+    };
+
+    try {
+      if (typeof CollegeCutoff?.find === 'function') {
+        const cutoffDocs = await CollegeCutoff.find({})
+          .select('examName district city yearlyCutoffs')
+          .limit(5_000)
+          .lean();
+
+        if (Array.isArray(cutoffDocs) && cutoffDocs.length > 0) {
+          const examSet = new Set();
+          const districtSet = new Set();
+          const citySet = new Set();
+          const categorySet = new Set(['General', 'OBC', 'EWS', 'SC', 'ST']);
+          const quotaSet = new Set(['All India', 'Home State']);
+
+          for (const d of cutoffDocs) {
+            if (d.examName) examSet.add(d.examName);
+            if (d.district) districtSet.add(d.district);
+            if (d.city) citySet.add(d.city);
+            for (const y of d.yearlyCutoffs || []) {
+              for (const c of y.categoryCutoffs || []) {
+                if (c.category) categorySet.add(c.category);
+                if (c.quota) quotaSet.add(c.quota);
+              }
+            }
+          }
+
+          cutoffStats = {
+            totalCollegeCutoffs: cutoffDocs.length,
+            exams: [...examSet].sort(),
+            categories: [...categorySet],
+            quotas: [...quotaSet].sort(),
+            districts: [...districtSet].sort(),
+            cities: [...citySet].sort(),
+          };
+        }
+      }
+    } catch {}
+
+    const totalColleges = cutoffStats.totalCollegeCutoffs > 0
+      ? cutoffStats.totalCollegeCutoffs
+      : byExam.NEET + byExam['12th'];
+
     const response = {
       success: true,
       totalColleges,
       byExam,
       coursesByExam,
       statesByExam,
+      cutoffFacets: cutoffStats,
     };
     metaCache.set('meta', response);
     return res.status(200).json(response);

@@ -38,6 +38,13 @@ const {
   editCollege,
   bulkAddColleges,
 } = require('../controllers/collegeController');
+const {
+  getCutoffsAdmin,
+  bulkJsonUpload,
+  createCollegeCutoff,
+  updateCollegeCutoff,
+  deleteCollegeCutoff,
+} = require('../controllers/collegeCutoffController');
 const { getPredictions, getDropdownOptions, getPredictorMeta } = require('../controllers/predictController');
 
 router.post('/predict', getPredictions);
@@ -47,6 +54,12 @@ router.get('/meta', getPredictorMeta);
 // College data is public to read through the predictor, but every management
 // operation is server-side-admin-only. A hidden frontend route is not security.
 router.use(verifyAdminAccess);
+router.get('/cutoffs', getCutoffsAdmin);
+router.post('/bulk-json', bulkJsonUpload);
+router.post('/cutoffs', createCollegeCutoff);
+router.put('/cutoffs/:id', updateCollegeCutoff);
+router.delete('/cutoffs/:id', deleteCollegeCutoff);
+
 router.post('/upload-pdf', upload.single('pdf'), uploadAndParsePDF);
 router.post('/upload-pdf/preview', upload.single('pdf'), uploadPdfPreview);
 router.post('/upload-pdf/commit', uploadPdfCommit);
