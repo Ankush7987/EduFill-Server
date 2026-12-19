@@ -16,6 +16,7 @@ const {
 
 const MGM_SAMPLE = {
   collegeName: 'Mahatma Gandhi Memorial Medical College (MGM)',
+  state: 'Madhya Pradesh',
   district: 'Indore',
   city: 'Indore',
   examName: 'NEET',
@@ -107,8 +108,17 @@ async function runControllerSuite() {
     find(query = {}) {
       let rows = cutoffStore.filter((d) => {
         if (query.examName instanceof RegExp && !query.examName.test(d.examName)) return false;
+        if (query.state?.$regex && !new RegExp(query.state.$regex, 'i').test(d.state || '')) return false;
         if (query.district?.$regex && !new RegExp(query.district.$regex, 'i').test(d.district)) return false;
         if (query.city?.$regex && !new RegExp(query.city.$regex, 'i').test(d.city)) return false;
+        if (Array.isArray(query.$or)) {
+          const anyOr = query.$or.some((cond) => {
+            if (cond.city?.$regex && new RegExp(cond.city.$regex, 'i').test(d.city || '')) return true;
+            if (cond.district?.$regex && new RegExp(cond.district.$regex, 'i').test(d.district || '')) return true;
+            return false;
+          });
+          if (!anyOr) return false;
+        }
         return true;
       });
       const chain = {
@@ -186,20 +196,28 @@ async function runControllerSuite() {
   assert.equal(secondUpload.body.updatedCount, 1);
   assert.equal(cutoffStore.length, 1, 'Re-upload must upsert instead of duplicating');
 
-  // 3c. Predict API (rank-wise + marks-wise)
+  // 3c. Predict API (rank-wise + DB-calibrated marks-wise + cascading state/city)
   const rankPred = await invoke(predictCtrl.getPredictions, {
-    body: { examName: 'NEET', mode: 'rank', value: 7500, category: 'General', quota: 'Home State', district: 'Indore', city: 'Indore' },
+    body: { examName: 'NEET', mode: 'rank', value: 7500, category: 'General', quota: 'Home State', state: 'Madhya Pradesh', district: 'Indore', city: 'Indore' },
   });
   assert.equal(rankPred.statusCode, 200);
   assert.equal(rankPred.body.summary.targetCount, 1);
+  assert.equal(rankPred.body.colleges[0].state, 'Madhya Pradesh');
   assert.equal(rankPred.body.colleges[0].officialWebsiteUrl, 'https://www.mgmmcindore.in');
   assert.equal(rankPred.body.colleges[0].yearlyCutoffs.length, 5);
 
   const marksPred = await invoke(predictCtrl.getPredictions, {
-    body: { examName: 'NEET', mode: 'marks', value: 650, category: 'General', quota: 'Home State' },
+    body: { examName: 'NEET', mode: 'marks', value: 650, category: 'General', quota: 'Home State', state: 'Madhya Pradesh' },
   });
   assert.equal(marksPred.statusCode, 200);
+  assert.equal(marksPred.body.effectiveMode, 'rank');
+  assert.ok(marksPred.body.calculatedRank > 0);
   assert.equal(marksPred.body.summary.safeCount, 1);
+
+  const metaRes = await invoke(predictCtrl.getPredictorMeta, {});
+  assert.equal(metaRes.statusCode, 200);
+  assert.deepEqual(metaRes.body.cutoffFacets.statesByExam.NEET, ['Madhya Pradesh']);
+  assert.deepEqual(metaRes.body.cutoffFacets.citiesByState['Madhya Pradesh'], ['Indore']);
 
   // 3d. Edit & recalculate average + trend
   const targetId = cutoffStore[0]._id;

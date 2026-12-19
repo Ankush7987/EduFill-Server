@@ -25,6 +25,7 @@ const yearlyCutoffSchema = new mongoose.Schema(
 const collegeCutoffSchema = new mongoose.Schema(
   {
     collegeName: { type: String, required: true, trim: true, maxlength: 260 },
+    state: { type: String, trim: true, default: '', maxlength: 120 },
     district: { type: String, trim: true, default: '', maxlength: 120 },
     city: { type: String, trim: true, default: '', maxlength: 120 },
     examName: { type: String, required: true, trim: true, default: 'NEET', maxlength: 40 },
@@ -52,7 +53,7 @@ const collegeCutoffSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
-collegeCutoffSchema.index({ examName: 1, district: 1, city: 1 });
+collegeCutoffSchema.index({ examName: 1, state: 1, district: 1, city: 1 });
 collegeCutoffSchema.index({ examName: 1, 'averageCutoff.rank': 1, 'averageCutoff.marks': -1 });
 
 collegeCutoffSchema.pre('validate', function preValidate() {

@@ -18,11 +18,16 @@ exports.getCutoffsAdmin = async (req, res) => {
   try {
     const search = sanitizeStr(req.query?.search || '', 120);
     const examName = sanitizeStr(req.query?.examName || 'All', 40);
+    const state = sanitizeStr(req.query?.state || 'All', 120);
     const trend = sanitizeStr(req.query?.trend || 'All', 20).toUpperCase();
+    const limit = Math.min(1000, Math.max(50, Number(req.query?.limit) || 750));
 
     const query = {};
     if (examName && examName !== 'All') {
       query.examName = new RegExp(`^${examName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+    }
+    if (state && state !== 'All') {
+      query.state = new RegExp(`^${state.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
     }
     if (trend && trend !== 'ALL') {
       query.trend = trend;
@@ -31,6 +36,7 @@ exports.getCutoffsAdmin = async (req, res) => {
       const safe = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       query.$or = [
         { collegeName: { $regex: safe, $options: 'i' } },
+        { state: { $regex: safe, $options: 'i' } },
         { district: { $regex: safe, $options: 'i' } },
         { city: { $regex: safe, $options: 'i' } },
         { examName: { $regex: safe, $options: 'i' } },
@@ -39,12 +45,13 @@ exports.getCutoffsAdmin = async (req, res) => {
 
     const docs = await CollegeCutoff.find(query)
       .sort({ examName: 1, 'averageCutoff.rank': 1, collegeName: 1 })
-      .limit(500)
+      .limit(limit)
       .lean();
 
     const colleges = docs.map((d) => ({
       id: String(d._id),
       collegeName: d.collegeName,
+      state: d.state || '',
       district: d.district || '',
       city: d.city || '',
       examName: d.examName || 'NEET',
@@ -124,6 +131,7 @@ exports.bulkJsonUpload = async (req, res) => {
           update: {
             $set: {
               collegeName: rec.collegeName,
+              state: rec.state || '',
               district: rec.district,
               city: rec.city,
               examName: rec.examName,
@@ -237,6 +245,7 @@ exports.updateCollegeCutoff = async (req, res) => {
       college: {
         id: String(updated._id),
         collegeName: updated.collegeName,
+        state: updated.state || '',
         district: updated.district,
         city: updated.city,
         examName: updated.examName,

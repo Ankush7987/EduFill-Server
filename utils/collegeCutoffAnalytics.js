@@ -2,6 +2,133 @@
 
 const SUPPORTED_YEARS = [2026, 2025, 2024, 2023, 2022];
 
+// Piecewise NEET marks -> AIR estimator used when a college only provides closingRank
+const MARKS_TO_RANK_TABLE = [
+  [720, 1],
+  [715, 20],
+  [710, 90],
+  [705, 350],
+  [700, 950],
+  [690, 2200],
+  [680, 4200],
+  [670, 7200],
+  [660, 11500],
+  [650, 17500],
+  [640, 25000],
+  [630, 35000],
+  [620, 46000],
+  [610, 58000],
+  [600, 72000],
+  [580, 102000],
+  [560, 138000],
+  [540, 178000],
+  [520, 225000],
+  [500, 280000],
+  [450, 430000],
+  [400, 610000],
+  [350, 820000],
+  [300, 1050000],
+  [200, 1520000],
+  [100, 2050000],
+  [1, 2350000],
+];
+
+function estimateRankFromMarks(rawMarks) {
+  const score = Math.max(1, Math.min(720, Number(rawMarks) || 0));
+  for (let i = 0; i < MARKS_TO_RANK_TABLE.length - 1; i++) {
+    const [m1, r1] = MARKS_TO_RANK_TABLE[i];
+    const [m2, r2] = MARKS_TO_RANK_TABLE[i + 1];
+    if (score >= m2 && score <= m1) {
+      const ratio = (m1 - score) / Math.max(1, m1 - m2);
+      return Math.max(1, Math.round(r1 + ratio * (r2 - r1)));
+    }
+  }
+  return 2350000;
+}
+
+/**
+ * Computes an estimated AIR from student marks by first calibrating against
+ * (closingMarks, closingRank) 5-year averages in MongoDB CollegeCutoff records,
+ * falling back smoothly to MARKS_TO_RANK_TABLE where DB anchor coverage ends.
+ */
+function estimateRankFromMarksUsingDb(rawMarks, docs = [], category = 'General') {
+  const score = Math.max(1, Math.min(720, Number(rawMarks) || 0));
+  const byBucket = new Map();
+
+  for (const doc of Array.isArray(docs) ? docs : []) {
+    const rows = pickPrimarySliceRows(doc?.yearlyCutoffs, category, null, {
+      allowQuotaFallback: true,
+      allowCategoryFallback: true,
+    });
+    for (const r of rows) {
+      const rk = Number(r.closingRank || 0);
+      const mk = Number(r.closingMarks || 0);
+      if (mk >= 100 && mk <= 720 && rk >= 1) {
+        const bucketKey = Math.round(mk);
+        if (!byBucket.has(bucketKey)) byBucket.set(bucketKey, []);
+        byBucket.get(bucketKey).push(rk);
+      }
+    }
+  }
+
+  const dbPoints = Array.from(byBucket.entries())
+    .map(([m, rankArr]) => {
+      const sorted = [...rankArr].sort((a, b) => a - b);
+      const mid = sorted[Math.floor(sorted.length / 2)];
+      return [m, Math.round(mid)];
+    })
+    .sort((a, b) => b[0] - a[0]);
+
+  if (dbPoints.length === 0) {
+    return {
+      estimatedRank: estimateRankFromMarks(score),
+      source: 'calibration_table',
+      anchorCount: 0,
+    };
+  }
+
+  // Keep monotone decreasing marks -> increasing rank sequence across DB anchors
+  const cleanPoints = [];
+  for (const pt of dbPoints) {
+    if (!cleanPoints.length || pt[1] >= cleanPoints[cleanPoints.length - 1][1]) {
+      cleanPoints.push(pt);
+    }
+  }
+
+  const topDb = cleanPoints[0];
+  const bottomDb = cleanPoints[cleanPoints.length - 1];
+
+  let calculated = null;
+  if (score >= topDb[0]) {
+    if (cleanPoints.length === 1 && topDb[0] < 600) {
+      calculated = estimateRankFromMarks(score);
+    } else {
+      const delta = score - topDb[0];
+      calculated = Math.max(1, Math.round(topDb[1] * Math.max(0.08, 1 - delta * 0.015)));
+    }
+  } else if (score <= bottomDb[0]) {
+    const delta = bottomDb[0] - score;
+    const tableDiff = Math.max(0, estimateRankFromMarks(score) - estimateRankFromMarks(bottomDb[0]));
+    calculated = Math.max(bottomDb[1], Math.round(bottomDb[1] + Math.max(delta * 400, tableDiff * 0.4)));
+  } else {
+    for (let i = 0; i < cleanPoints.length - 1; i++) {
+      const [m1, r1] = cleanPoints[i];
+      const [m2, r2] = cleanPoints[i + 1];
+      if (score >= m2 && score <= m1) {
+        const ratio = (m1 - score) / Math.max(1, m1 - m2);
+        calculated = Math.max(1, Math.round(r1 + ratio * (r2 - r1)));
+        break;
+      }
+    }
+  }
+
+  return {
+    estimatedRank: calculated ?? estimateRankFromMarks(score),
+    source: 'database_5yr_average',
+    anchorCount: cleanPoints.length,
+  };
+}
+
 const sanitizeStr = (v, max = 200) =>
   String(v ?? '')
     .replace(/[\u0000-\u001F\u007F]/g, ' ')
@@ -36,11 +163,29 @@ function buildCollegeCutoffKey(doc = {}) {
   ].join('::');
 }
 
-function pickPrimarySliceRows(yearlyCutoffs = [], preferredCategory = null, preferredQuota = null) {
+function normalizeCategoryLabel(val = '') {
+  const s = String(val || '').trim().toLowerCase();
+  if (s === 'gen' || s === 'general' || s === 'open' || s === 'ur') return 'general';
+  if (s.includes('obc')) return 'obc';
+  if (s.includes('ews')) return 'ews';
+  if (s === 'sc' || s.includes('scheduled caste')) return 'sc';
+  if (s === 'st' || s.includes('scheduled tribe')) return 'st';
+  return s;
+}
+
+function pickPrimarySliceRows(
+  yearlyCutoffs = [],
+  preferredCategory = null,
+  preferredQuota = null,
+  { allowQuotaFallback = false, allowCategoryFallback = false } = {}
+) {
   const rows = [];
   const sortedYears = [...(Array.isArray(yearlyCutoffs) ? yearlyCutoffs : [])].sort(
     (a, b) => Number(b.year || 0) - Number(a.year || 0)
   );
+
+  const normPrefCat = preferredCategory ? normalizeCategoryLabel(preferredCategory) : null;
+  const hasSpecificQuota = preferredQuota && !/^all(?:\s+quotas?)?$/i.test(preferredQuota);
 
   for (const yrBlock of sortedYears) {
     const year = Number(yrBlock?.year);
@@ -49,16 +194,25 @@ function pickPrimarySliceRows(yearlyCutoffs = [], preferredCategory = null, pref
     if (!entries.length) continue;
 
     let chosen = null;
-    if (preferredCategory) {
-      const catMatches = entries.filter(
-        (e) => String(e.category || '').toLowerCase() === String(preferredCategory).toLowerCase()
+    if (normPrefCat) {
+      let catMatches = entries.filter(
+        (e) => normalizeCategoryLabel(e.category) === normPrefCat
       );
+      if (!catMatches.length && allowCategoryFallback) {
+        catMatches = entries.filter((e) => normalizeCategoryLabel(e.category) === 'general');
+        if (!catMatches.length) catMatches = entries;
+      }
+
       if (catMatches.length) {
-        if (preferredQuota && !/^all(?:\s+quotas?)?$/i.test(preferredQuota)) {
+        if (hasSpecificQuota) {
           chosen =
             catMatches.find(
-              (e) => String(e.quota || '').toLowerCase() === String(preferredQuota).toLowerCase()
-            ) || null;
+              (e) => String(e.quota || '').trim().toLowerCase() === String(preferredQuota).trim().toLowerCase()
+            ) ||
+            catMatches.find((e) =>
+              String(e.quota || '').toLowerCase().includes(String(preferredQuota).trim().toLowerCase())
+            ) ||
+            (allowQuotaFallback ? catMatches[0] : null);
         } else {
           chosen =
             catMatches.find((e) => /home\s*state/i.test(String(e.quota || ''))) ||
@@ -70,10 +224,10 @@ function pickPrimarySliceRows(yearlyCutoffs = [], preferredCategory = null, pref
       chosen =
         entries.find(
           (e) =>
-            String(e.category || '').toLowerCase() === 'general' &&
+            normalizeCategoryLabel(e.category) === 'general' &&
             /home\s*state/i.test(String(e.quota || ''))
         ) ||
-        entries.find((e) => String(e.category || '').toLowerCase() === 'general') ||
+        entries.find((e) => normalizeCategoryLabel(e.category) === 'general') ||
         entries[0];
     }
 
@@ -96,8 +250,13 @@ function pickPrimarySliceRows(yearlyCutoffs = [], preferredCategory = null, pref
  * Computes 5-year averageCutoff { rank, marks } and competition trend
  * ('TOUGHER' | 'EASIER' | 'STABLE') comparing recent years vs older years.
  */
-function computeAverageAndTrend(yearlyCutoffs = [], preferredCategory = null, preferredQuota = null) {
-  const rows = pickPrimarySliceRows(yearlyCutoffs, preferredCategory, preferredQuota);
+function computeAverageAndTrend(
+  yearlyCutoffs = [],
+  preferredCategory = null,
+  preferredQuota = null,
+  sliceOpts = {}
+) {
+  const rows = pickPrimarySliceRows(yearlyCutoffs, preferredCategory, preferredQuota, sliceOpts);
 
   const validRanks = rows.map((r) => r.closingRank).filter((v) => v > 0);
   const validMarks = rows.map((r) => r.closingMarks).filter((v) => v > 0);
@@ -123,7 +282,6 @@ function computeAverageAndTrend(yearlyCutoffs = [], preferredCategory = null, pr
       const rAvg = recentRanks.reduce((s, v) => s + v, 0) / recentRanks.length;
       const oAvg = olderRanks.reduce((s, v) => s + v, 0) / olderRanks.length;
       const pctDelta = (rAvg - oAvg) / Math.max(1, oAvg);
-      // Lower closing rank = tougher competition
       if (pctDelta <= -0.04) trend = 'TOUGHER';
       else if (pctDelta >= 0.04) trend = 'EASIER';
     }
@@ -159,6 +317,7 @@ function validateCollegeCutoffRecord(raw, idx = 0) {
   }
 
   const collegeName = sanitizeStr(raw.collegeName, 260);
+  const state = sanitizeStr(raw.state || '', 120);
   const district = sanitizeStr(raw.district || '', 120);
   const city = sanitizeStr(raw.city || '', 120);
   const examName = sanitizeStr(raw.examName || 'NEET', 40) || 'NEET';
@@ -173,7 +332,9 @@ function validateCollegeCutoffRecord(raw, idx = 0) {
 
   const rawYearly = Array.isArray(raw.yearlyCutoffs) ? raw.yearlyCutoffs : [];
   if (rawYearly.length === 0) {
-    errors.push(`Item #${idx + 1} (${collegeName || 'Unnamed'}): "yearlyCutoffs" must contain at least one year entry.`);
+    errors.push(
+      `Item #${idx + 1} (${collegeName || 'Unnamed'}): "yearlyCutoffs" must contain at least one year entry.`
+    );
   }
 
   const cleanYearlyMap = new Map();
@@ -209,7 +370,9 @@ function validateCollegeCutoffRecord(raw, idx = 0) {
 
   const yearlyCutoffs = Array.from(cleanYearlyMap.values()).sort((a, b) => b.year - a.year);
   if (yearlyCutoffs.length === 0 && rawYearly.length > 0) {
-    errors.push(`Item #${idx + 1} (${collegeName || 'Unnamed'}): No valid closingRank or closingMarks values found in yearlyCutoffs.`);
+    errors.push(
+      `Item #${idx + 1} (${collegeName || 'Unnamed'}): No valid closingRank or closingMarks values found in yearlyCutoffs.`
+    );
   }
 
   if (errors.length > 0) {
@@ -219,6 +382,7 @@ function validateCollegeCutoffRecord(raw, idx = 0) {
   const { averageCutoff, trend } = computeAverageAndTrend(yearlyCutoffs);
   const record = {
     collegeName,
+    state,
     district,
     city,
     examName,
@@ -236,21 +400,43 @@ function validateCollegeCutoffRecord(raw, idx = 0) {
  * Classifies one CollegeCutoff document against a student's rank or marks value.
  * Compares against both the 5-year average and the 2022-2026 yearly cutoffs.
  */
-function evaluateCollegePrediction(doc, { mode = 'rank', value, category = 'General', quota = 'All Quotas' }) {
+function evaluateCollegePrediction(
+  doc,
+  {
+    mode = 'rank',
+    value,
+    category = 'General',
+    quota = 'All Quotas',
+    allowQuotaFallback = false,
+    allowCategoryFallback = false,
+    allowExtendedDream = false,
+  }
+) {
   const { averageCutoff, trend, rows } = computeAverageAndTrend(
     doc.yearlyCutoffs,
     category,
-    quota
+    quota,
+    { allowQuotaFallback, allowCategoryFallback }
   );
 
-  // If college has no cutoffs matching exact category/quota filter, skip it
   if (!rows.length) {
     return { included: false };
   }
 
   const latest = rows[0];
-  if (mode === 'marks') {
-    const validMarks = rows.map((r) => r.closingMarks).filter((v) => v > 0);
+  let effectiveMode = mode;
+  let effectiveValue = Number(value);
+
+  const validMarks = rows.map((r) => r.closingMarks).filter((v) => v > 0);
+  const validRanks = rows.map((r) => r.closingRank).filter((v) => v > 0);
+
+  // If student searched Marks-wise on a record that only stores Rank, estimate AIR cleanly
+  if (effectiveMode === 'marks' && validMarks.length === 0 && validRanks.length > 0) {
+    effectiveMode = 'rank';
+    effectiveValue = estimateRankFromMarks(effectiveValue);
+  }
+
+  if (effectiveMode === 'marks') {
     if (!validMarks.length) return { included: false };
 
     const avgMarks = averageCutoff.marks;
@@ -261,9 +447,9 @@ function evaluateCollegePrediction(doc, { mode = 'rank', value, category = 'Gene
     const dreamFloor = targetFloor - 45;
 
     let safetyCategory = null;
-    if (value >= highestSafeBar) safetyCategory = 'Safe';
-    else if (value >= targetFloor) safetyCategory = 'Target';
-    else if (value >= dreamFloor) safetyCategory = 'Dream';
+    if (effectiveValue >= highestSafeBar) safetyCategory = 'Safe';
+    else if (effectiveValue >= targetFloor) safetyCategory = 'Target';
+    else if (effectiveValue >= dreamFloor || allowExtendedDream) safetyCategory = 'Dream';
     else return { included: false };
 
     return {
@@ -273,29 +459,25 @@ function evaluateCollegePrediction(doc, { mode = 'rank', value, category = 'Gene
       latestCutoff: { year: latest.year, rank: latest.closingRank, marks: latest.closingMarks },
       matchedYearlyCutoffs: rows,
       trend: trend || doc.trend || 'STABLE',
-      margin: Number((value - avgMarks).toFixed(1)),
+      margin: Number((effectiveValue - avgMarks).toFixed(1)),
     };
   }
 
-  // mode === 'rank' (lower AIR is better)
-  const validRanks = rows.map((r) => r.closingRank).filter((v) => v > 0);
+  // Rank-wise comparison
   if (!validRanks.length) return { included: false };
 
   const avgRank = averageCutoff.rank;
   const latestRank = latest.closingRank || avgRank;
   const widestYearRank = Math.max(...validRanks, avgRank);
 
-  // Safe: student's rank is at or better than BOTH 5-year avg & latest closing rank (or >= 8% cushion)
   const safeCeiling = Math.min(avgRank, latestRank);
-  // Target: within historical widest closing rank + 10% buffer
   const targetCeiling = Math.max(widestYearRank * 1.1, avgRank + 800);
-  // Dream: aspirational reach up to 1.55x widest rank (or +3500 for ultra-low top ranks)
   const dreamCeiling = Math.max(widestYearRank * 1.55, avgRank + 3500);
 
   let safetyCategory = null;
-  if (value <= safeCeiling || value <= avgRank * 0.92) safetyCategory = 'Safe';
-  else if (value <= targetCeiling) safetyCategory = 'Target';
-  else if (value <= dreamCeiling) safetyCategory = 'Dream';
+  if (effectiveValue <= safeCeiling || effectiveValue <= avgRank * 0.92) safetyCategory = 'Safe';
+  else if (effectiveValue <= targetCeiling) safetyCategory = 'Target';
+  else if (effectiveValue <= dreamCeiling || allowExtendedDream) safetyCategory = 'Dream';
   else return { included: false };
 
   return {
@@ -305,15 +487,18 @@ function evaluateCollegePrediction(doc, { mode = 'rank', value, category = 'Gene
     latestCutoff: { year: latest.year, rank: latest.closingRank, marks: latest.closingMarks },
     matchedYearlyCutoffs: rows,
     trend: trend || doc.trend || 'STABLE',
-    margin: Math.round(avgRank - value),
+    margin: Math.round(avgRank - effectiveValue),
   };
 }
 
 module.exports = {
   SUPPORTED_YEARS,
+  estimateRankFromMarks,
+  estimateRankFromMarksUsingDb,
   sanitizeStr,
   isValidHttpUrl,
   buildCollegeCutoffKey,
+  normalizeCategoryLabel,
   pickPrimarySliceRows,
   computeAverageAndTrend,
   validateCollegeCutoffRecord,
