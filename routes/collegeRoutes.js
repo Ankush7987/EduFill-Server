@@ -51,11 +51,13 @@ const {
   getDropdownOptions,
   getPredictorMeta,
   getCollegeCutoffDetail,
+  getCollegeDirectory,
 } = require('../controllers/predictController');
 
 router.post('/predict', publicHeavyLimiter, getPredictions);
 router.post('/dropdown', publicHeavyLimiter, getDropdownOptions);
 router.get('/meta', publicHeavyLimiter, getPredictorMeta);
+router.get('/directory', publicHeavyLimiter, getCollegeDirectory);
 router.get('/cutoff-detail/:id', publicHeavyLimiter, getCollegeCutoffDetail);
 
 // College data is public to read through the predictor, but every management

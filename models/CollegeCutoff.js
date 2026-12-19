@@ -1,7 +1,11 @@
 'use strict';
 
 const mongoose = require('mongoose');
-const { computeAverageAndTrend, buildCollegeCutoffKey } = require('../utils/collegeCutoffAnalytics');
+const {
+  computeAverageAndTrend,
+  buildCollegeCutoffKey,
+  inferCollegeCourse,
+} = require('../utils/collegeCutoffAnalytics');
 
 const categoryCutoffSchema = new mongoose.Schema(
   {
@@ -29,6 +33,7 @@ const collegeCutoffSchema = new mongoose.Schema(
     district: { type: String, trim: true, default: '', maxlength: 120 },
     city: { type: String, trim: true, default: '', maxlength: 120 },
     examName: { type: String, required: true, trim: true, default: 'NEET', maxlength: 40 },
+    course: { type: String, trim: true, default: '', maxlength: 60 },
     officialWebsiteUrl: {
       type: String,
       required: true,
@@ -53,11 +58,12 @@ const collegeCutoffSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
-collegeCutoffSchema.index({ examName: 1, state: 1, district: 1, city: 1 });
+collegeCutoffSchema.index({ examName: 1, course: 1, state: 1, district: 1, city: 1 });
 collegeCutoffSchema.index({ examName: 1, 'averageCutoff.rank': 1, 'averageCutoff.marks': -1 });
 
 collegeCutoffSchema.pre('validate', function preValidate() {
   this.normalizedKey = buildCollegeCutoffKey(this);
+  this.course = inferCollegeCourse(this.collegeName, this.examName, this.course);
   const { averageCutoff, trend } = computeAverageAndTrend(this.yearlyCutoffs);
   this.averageCutoff = averageCutoff;
   this.trend = trend;

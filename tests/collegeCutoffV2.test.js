@@ -260,6 +260,30 @@ async function runControllerSuite() {
   assert.equal(metaRes.statusCode, 200);
   assert.deepEqual(metaRes.body.cutoffFacets.statesByExam.NEET, ['Madhya Pradesh']);
   assert.deepEqual(metaRes.body.cutoffFacets.citiesByState['Madhya Pradesh'], ['Indore']);
+  assert.deepEqual(metaRes.body.cutoffFacets.courses, ['MBBS']);
+
+  const dirRes = await invoke(predictCtrl.getCollegeDirectory, { query: { search: 'Mahatma' } });
+  assert.equal(dirRes.statusCode, 200);
+  assert.equal(dirRes.body.colleges.length, 1);
+  assert.equal(dirRes.body.colleges[0].course, 'MBBS');
+
+  const dreamFilteredRes = await invoke(predictCtrl.getPredictions, {
+    body: {
+      examName: 'NEET',
+      course: 'MBBS',
+      mode: 'rank',
+      value: 5000,
+      category: 'General',
+      quota: 'Home State',
+      dreamCollegeIds: [cutoffStore[0]._id],
+      safetyFilter: 'MyDream',
+    },
+  });
+  assert.equal(dreamFilteredRes.statusCode, 200);
+  assert.equal(dreamFilteredRes.body.summary.myDreamCount, 1);
+  assert.equal(dreamFilteredRes.body.colleges.length, 1);
+  assert.equal(dreamFilteredRes.body.colleges[0].isUserDream, true);
+  assert.equal(dreamFilteredRes.body.colleges[0].dreamEligible, true);
 
   // 3d. Edit & recalculate average + trend
   const targetId = cutoffStore[0]._id;

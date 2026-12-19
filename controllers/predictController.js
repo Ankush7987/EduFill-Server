@@ -3,6 +3,7 @@
 const College = require('../models/College');
 const CollegeCutoff = require('../models/CollegeCutoff');
 const {
+  inferCollegeCourse,
   estimateRankFromMarks,
   estimateRankFromMarksUsingDb,
   evaluateCollegePrediction,
@@ -45,6 +46,7 @@ class BoundedTtlCache {
 
 const predictionCache = new BoundedTtlCache({ ttlMs: 10 * 60_000, maxEntries: 5_000 });
 const collegeDetailCache = new BoundedTtlCache({ ttlMs: 10 * 60_000, maxEntries: 1_500 });
+const directoryCache = new BoundedTtlCache({ ttlMs: 10 * 60_000, maxEntries: 20 });
 const dropdownCache = new BoundedTtlCache({ ttlMs: 10 * 60_000, maxEntries: 2_000 });
 const metaCache = new BoundedTtlCache({ ttlMs: 10 * 60_000, maxEntries: 10 });
 const isValidObjectId = (v) => /^[0-9a-fA-F]{24}$/.test(String(v || ''));
@@ -89,6 +91,7 @@ function isV2PredictRequest(body = {}) {
 
 function parseV2PredictRequest(body = {}) {
   const examName = sanitizeText(body.examName || body.exam || 'NEET', 40) || 'NEET';
+  const course = sanitizeText(body.course || 'All Courses', 60) || 'All Courses';
   const mode = body.mode === 'marks' ? 'marks' : 'rank';
   const value = Number(body.value ?? body.rank);
   const category = sanitizeText(body.category || 'General', 40) || 'General';
@@ -101,11 +104,22 @@ function parseV2PredictRequest(body = {}) {
   const rawLimit = Number(body.limit || 100);
   const limit = Number.isFinite(rawLimit) ? Math.min(200, Math.max(1, Math.round(rawLimit))) : 100;
   const rawSafety = sanitizeText(body.safetyFilter || 'All', 20);
-  const safetyFilter = ['All', 'Safe', 'Target', 'Dream'].includes(rawSafety) ? rawSafety : 'All';
+  const safetyFilter = ['All', 'Safe', 'Target', 'Dream', 'MyDream'].includes(rawSafety)
+    ? rawSafety
+    : 'All';
   const rawSort = sanitizeText(body.sortBy || 'safety', 20).toLowerCase();
-  const sortBy = ['safety', 'rank', 'marks'].includes(rawSort) ? rawSort : 'safety';
+  const sortBy = ['safety', 'closest', 'rank', 'marks'].includes(rawSort) ? rawSort : 'safety';
   const search = sanitizeText(body.search || '', 80).toLowerCase();
   const compact = Boolean(body.compact);
+  const dreamCollegeIds = Array.isArray(body.dreamCollegeIds)
+    ? Array.from(
+        new Set(
+          body.dreamCollegeIds
+            .map((id) => sanitizeText(id, 40))
+            .filter((id) => isValidObjectId(id))
+        )
+      ).slice(0, 200)
+    : [];
 
   if (!Number.isFinite(value) || value <= 0 || value > 10_000_000) {
     throw Object.assign(
@@ -120,6 +134,7 @@ function parseV2PredictRequest(body = {}) {
 
   return {
     examName,
+    course,
     mode,
     value,
     category,
@@ -133,7 +148,20 @@ function parseV2PredictRequest(body = {}) {
     sortBy,
     search,
     compact,
+    dreamCollegeIds,
   };
+}
+
+function isAllCourseFilter(course = '') {
+  return !course || /^all(?:\s+courses?)?$/i.test(String(course).trim());
+}
+
+function filterDocsByCourse(docs = [], course = '') {
+  if (isAllCourseFilter(course)) return docs;
+  const target = String(course).trim().toLowerCase();
+  return docs.filter(
+    (d) => inferCollegeCourse(d.collegeName, d.examName, d.course).toLowerCase() === target
+  );
 }
 
 function isWildcardLocation(val = '') {
@@ -196,6 +224,7 @@ function scoreCutoffsList(docs, evalOpts) {
       district: doc.district || '',
       city: doc.city || '',
       examName: doc.examName || evalOpts.examName,
+      course: inferCollegeCourse(doc.collegeName, doc.examName || evalOpts.examName, doc.course),
       officialWebsiteUrl: doc.officialWebsiteUrl || '',
       yearlyCutoffs: Array.isArray(doc.yearlyCutoffs)
         ? [...doc.yearlyCutoffs].sort((a, b) => Number(b.year || 0) - Number(a.year || 0))
@@ -302,6 +331,7 @@ async function handleV2Prediction(req, res) {
   const input = parseV2PredictRequest(req.body);
   const baseCacheKey = `v2_base::${JSON.stringify({
     examName: input.examName,
+    course: input.course,
     mode: input.mode,
     value: input.value,
     category: input.category,
@@ -315,7 +345,7 @@ async function handleV2Prediction(req, res) {
 
   if (!baseResult) {
     const strictQuery = buildCollegeCutoffQuery(input, { includeState: true, includeLocation: true });
-    let docs = await CollegeCutoff.find(strictQuery).lean();
+    let docs = filterDocsByCourse(await CollegeCutoff.find(strictQuery).lean(), input.course);
     let isFallback = false;
     let fallbackReason = null;
 
@@ -348,7 +378,7 @@ async function handleV2Prediction(req, res) {
       effectiveValue = calculatedRank;
     }
 
-    // 1st pass: strict match on state, city/district, category & quota
+    // 1st pass: strict match on state, city/district, course, category & quota
     let result = scoreCutoffsList(docs, {
       mode: effectiveMode,
       value: effectiveValue,
@@ -360,9 +390,12 @@ async function handleV2Prediction(req, res) {
     // 2nd pass: if 0 matches and CollegeCutoff docs exist, relax city->state->all or quota/category smoothly
     if (result.matched.length === 0) {
       if (!docs.length && !isWildcardLocation(input.state) && (!isWildcardLocation(input.district) || !isWildcardLocation(input.city))) {
-        docs = await CollegeCutoff.find(
-          buildCollegeCutoffQuery(input, { includeState: true, includeLocation: false })
-        ).lean();
+        docs = filterDocsByCourse(
+          await CollegeCutoff.find(
+            buildCollegeCutoffQuery(input, { includeState: true, includeLocation: false })
+          ).lean(),
+          input.course
+        );
         if (docs.length) {
           isFallback = true;
           fallbackReason = 'city_expanded_to_state';
@@ -370,9 +403,12 @@ async function handleV2Prediction(req, res) {
       }
 
       if (!docs.length && (!isWildcardLocation(input.state) || !isWildcardLocation(input.district) || !isWildcardLocation(input.city))) {
-        docs = await CollegeCutoff.find(
-          buildCollegeCutoffQuery(input, { includeState: false, includeLocation: false })
-        ).lean();
+        docs = filterDocsByCourse(
+          await CollegeCutoff.find(
+            buildCollegeCutoffQuery(input, { includeState: false, includeLocation: false })
+          ).lean(),
+          input.course
+        );
         if (docs.length) {
           isFallback = true;
           fallbackReason = 'location_expanded';
@@ -428,10 +464,18 @@ async function handleV2Prediction(req, res) {
       }
     }
 
+    // High-to-Low sorting:
+    // 1. Confirmed Safe first, sorted highest prestige -> lowest (best rank cutoff first / highest marks first)
+    // 2. Target borderline next, sorted closest to student's cutoff ("bilkul pass") first
+    // 3. Dream stretch colleges next
     const tierOrder = { Safe: 0, Target: 1, Dream: 2 };
     result.matched.sort((a, b) => {
       const tDiff = (tierOrder[a.safetyCategory] ?? 3) - (tierOrder[b.safetyCategory] ?? 3);
       if (tDiff !== 0) return tDiff;
+      if (a.safetyCategory === 'Target' || a.safetyCategory === 'Dream') {
+        const gapDiff = Math.abs(Number(a.margin || 0)) - Math.abs(Number(b.margin || 0));
+        if (gapDiff !== 0) return gapDiff;
+      }
       if (effectiveMode === 'marks') {
         return (
           Number(b.categoryAverageCutoff?.marks || 0) -
@@ -450,6 +494,7 @@ async function handleV2Prediction(req, res) {
       effectiveMode,
       calculatedRank,
       rankCalculationSource,
+      effectiveValue,
       safeCount: result.safeCount,
       targetCount: result.targetCount,
       dreamCount: result.dreamCount,
@@ -458,19 +503,83 @@ async function handleV2Prediction(req, res) {
     predictionCache.set(baseCacheKey, baseResult);
   }
 
-  let filtered = baseResult.matched;
-  if (input.safetyFilter !== 'All') {
+  // Evaluate student-selected Dream Colleges from the full DB directory:
+  // If a selected college fits the student's rank/marks ("rank ke hisab se mil jaye"),
+  // flag it cleanly as an eligible Dream College (dreamEligible: true) & include in MyDream!
+  let workingMatched = baseResult.matched;
+  let myDreamCount = 0;
+  let safeCount = baseResult.safeCount;
+  let targetCount = baseResult.targetCount;
+  let dreamCount = baseResult.dreamCount;
+
+  if (input.dreamCollegeIds.length > 0) {
+    const dreamSet = new Set(input.dreamCollegeIds);
+    const enriched = workingMatched.map((c) => {
+      if (!dreamSet.has(c.id)) return c;
+      const eligible = c.safetyCategory === 'Safe' || c.safetyCategory === 'Target';
+      if (eligible) myDreamCount++;
+      return {
+        ...c,
+        isUserDream: true,
+        dreamEligible: eligible,
+      };
+    });
+
+    const alreadyIncludedIds = new Set(enriched.map((c) => c.id));
+    const missingDreamIds = input.dreamCollegeIds.filter((id) => !alreadyIncludedIds.has(id));
+
+    if (missingDreamIds.length > 0 && typeof CollegeCutoff?.find === 'function') {
+      try {
+        const extraDocs = await CollegeCutoff.find({ _id: { $in: missingDreamIds } }).lean();
+        const extraEvaluated = scoreCutoffsList(extraDocs, {
+          mode: baseResult.effectiveMode,
+          value: baseResult.effectiveValue,
+          category: input.category,
+          quota: input.quota,
+          examName: input.examName,
+          allowQuotaFallback: true,
+          allowCategoryFallback: true,
+          allowExtendedDream: false,
+        });
+        for (const item of extraEvaluated.matched) {
+          const eligible = item.safetyCategory === 'Safe' || item.safetyCategory === 'Target';
+          if (eligible) {
+            myDreamCount++;
+            if (item.safetyCategory === 'Safe') safeCount++;
+            else if (item.safetyCategory === 'Target') targetCount++;
+            else dreamCount++;
+            enriched.push({
+              ...item,
+              isUserDream: true,
+              dreamEligible: true,
+            });
+          }
+        }
+      } catch {}
+    }
+
+    workingMatched = enriched;
+  }
+
+  let filtered = workingMatched;
+  if (input.safetyFilter === 'MyDream') {
+    filtered = filtered.filter((c) => c.isUserDream && c.dreamEligible);
+  } else if (input.safetyFilter !== 'All') {
     filtered = filtered.filter((c) => c.safetyCategory === input.safetyFilter);
   }
   if (input.search) {
     filtered = filtered.filter((c) =>
-      `${c.collegeName} ${c.state} ${c.city} ${c.district} ${c.examName}`
+      `${c.collegeName} ${c.course || ''} ${c.state} ${c.city} ${c.district} ${c.examName}`
         .toLowerCase()
         .includes(input.search)
     );
   }
 
-  if (input.sortBy === 'rank') {
+  if (input.sortBy === 'closest') {
+    filtered = [...filtered].sort(
+      (a, b) => Math.abs(Number(a.margin || 0)) - Math.abs(Number(b.margin || 0))
+    );
+  } else if (input.sortBy === 'rank') {
     filtered = [...filtered].sort(
       (a, b) =>
         (Number(a.categoryAverageCutoff?.rank) || Number.MAX_SAFE_INTEGER) -
@@ -506,18 +615,20 @@ async function handleV2Prediction(req, res) {
     calculatedRank: baseResult.calculatedRank,
     rankCalculationSource: baseResult.rankCalculationSource,
     examName: input.examName,
+    course: input.course,
     value: input.value,
     state: input.state || '',
     category: input.category,
     quota: input.quota,
-    totalFound: baseResult.matched.length,
+    totalFound: workingMatched.length,
     summary: {
-      totalFound: baseResult.matched.length,
+      totalFound: workingMatched.length,
       filteredFound: totalFiltered,
       returnedCount: colleges.length,
-      safeCount: baseResult.safeCount,
-      targetCount: baseResult.targetCount,
-      dreamCount: baseResult.dreamCount,
+      safeCount,
+      targetCount,
+      dreamCount,
+      myDreamCount,
     },
     pagination: {
       page: input.page,
@@ -910,12 +1021,14 @@ exports.getPredictorMeta = async (_req, res) => {
     try {
       if (typeof CollegeCutoff?.find === 'function') {
         const cutoffDocs = await CollegeCutoff.find({})
-          .select('examName state district city yearlyCutoffs')
+          .select('collegeName examName course state district city yearlyCutoffs')
           .limit(5_000)
           .lean();
 
         if (Array.isArray(cutoffDocs) && cutoffDocs.length > 0) {
           const examSet = new Set();
+          const courseSet = new Set();
+          const coursesByExamMap = new Map();
           const stateSet = new Set();
           const districtSet = new Set();
           const citySet = new Set();
@@ -927,11 +1040,17 @@ exports.getPredictorMeta = async (_req, res) => {
 
           for (const d of cutoffDocs) {
             const ex = d.examName || 'NEET';
+            const cr = inferCollegeCourse(d.collegeName, ex, d.course);
             const st = d.state ? String(d.state).trim() : '';
             const cty = d.city ? String(d.city).trim() : '';
             const dst = d.district ? String(d.district).trim() : '';
 
             examSet.add(ex);
+            if (cr) {
+              courseSet.add(cr);
+              if (!coursesByExamMap.has(ex)) coursesByExamMap.set(ex, new Set());
+              coursesByExamMap.get(ex).add(cr);
+            }
             if (dst) districtSet.add(dst);
             if (cty) citySet.add(cty);
             if (st) {
@@ -958,6 +1077,10 @@ exports.getPredictorMeta = async (_req, res) => {
             }
           }
 
+          const coursesByExamObj = {};
+          for (const [ex, set] of coursesByExamMap.entries()) {
+            coursesByExamObj[ex] = [...set].sort();
+          }
           const statesByExamObj = {};
           for (const [ex, set] of statesByExamMap.entries()) {
             statesByExamObj[ex] = [...set].sort();
@@ -977,6 +1100,8 @@ exports.getPredictorMeta = async (_req, res) => {
           cutoffStats = {
             totalCollegeCutoffs: cutoffDocs.length,
             exams: [...examSet].sort(),
+            courses: [...courseSet].sort(),
+            coursesByExam: coursesByExamObj,
             categories: [...categorySet],
             quotas: [...quotaSet].sort(),
             states: [...stateSet].sort(),
@@ -1058,9 +1183,71 @@ exports.getCollegeCutoffDetail = async (req, res) => {
   }
 };
 
+exports.getCollegeDirectory = async (req, res) => {
+  try {
+    const search = sanitizeText(req.query?.search || '', 80).toLowerCase();
+    const courseFilter = sanitizeText(req.query?.course || 'All Courses', 60);
+    const stateFilter = sanitizeText(req.query?.state || '', 120).toLowerCase();
+    const examFilter = sanitizeText(req.query?.examName || '', 40);
+
+    let fullDirectory = directoryCache.get('all');
+    if (!fullDirectory) {
+      const docs = await CollegeCutoff.find({})
+        .select('collegeName examName course state district city averageCutoff officialWebsiteUrl')
+        .sort({ 'averageCutoff.rank': 1, collegeName: 1 })
+        .limit(2_500)
+        .lean();
+
+      fullDirectory = docs.map((d) => ({
+        id: String(d._id),
+        collegeName: d.collegeName,
+        examName: d.examName || 'NEET',
+        course: inferCollegeCourse(d.collegeName, d.examName || 'NEET', d.course),
+        state: d.state || '',
+        district: d.district || '',
+        city: d.city || '',
+        averageCutoff: d.averageCutoff || { rank: 0, marks: 0 },
+        officialWebsiteUrl: d.officialWebsiteUrl || '',
+      }));
+      directoryCache.set('all', fullDirectory);
+    }
+
+    let items = fullDirectory;
+    if (examFilter && !/^all/i.test(examFilter)) {
+      const re = buildFlexibleExamRegex(examFilter);
+      if (re) items = items.filter((c) => re.test(c.examName));
+    }
+    if (!isAllCourseFilter(courseFilter)) {
+      const cTarget = courseFilter.toLowerCase();
+      items = items.filter((c) => c.course.toLowerCase() === cTarget);
+    }
+    if (stateFilter && !isWildcardLocation(stateFilter)) {
+      items = items.filter((c) => String(c.state || '').toLowerCase() === stateFilter);
+    }
+    if (search) {
+      items = items.filter((c) =>
+        `${c.collegeName} ${c.course} ${c.state} ${c.city} ${c.district}`
+          .toLowerCase()
+          .includes(search)
+      );
+    }
+
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    return res.status(200).json({
+      success: true,
+      total: items.length,
+      colleges: items,
+    });
+  } catch (error) {
+    console.error('Directory error:', error);
+    return res.status(500).json({ success: false, message: 'Unable to load college directory.' });
+  }
+};
+
 exports.clearPredictorCaches = () => {
   predictionCache.clear();
   collegeDetailCache.clear();
+  directoryCache.clear();
   dropdownCache.clear();
   metaCache.clear();
 };

@@ -321,6 +321,7 @@ function validateCollegeCutoffRecord(raw, idx = 0) {
   const district = sanitizeStr(raw.district || '', 120);
   const city = sanitizeStr(raw.city || '', 120);
   const examName = sanitizeStr(raw.examName || 'NEET', 40) || 'NEET';
+  const course = inferCollegeCourse(collegeName, examName, raw.course);
   const officialWebsiteUrl = sanitizeStr(raw.officialWebsiteUrl, 500);
 
   if (!collegeName) errors.push(`Item #${idx + 1}: "collegeName" is required.`);
@@ -386,6 +387,7 @@ function validateCollegeCutoffRecord(raw, idx = 0) {
     district,
     city,
     examName,
+    course,
     officialWebsiteUrl,
     yearlyCutoffs,
     averageCutoff,
@@ -463,19 +465,20 @@ function evaluateCollegePrediction(
     };
   }
 
-  // Rank-wise comparison
+  // Strict Confirmed Safe + High-to-Low Rank-wise comparison:
+  // Student is Safe ONLY when rank comfortably beats BOTH 5-yr avg AND latest closing rank
   if (!validRanks.length) return { included: false };
 
   const avgRank = averageCutoff.rank;
   const latestRank = latest.closingRank || avgRank;
   const widestYearRank = Math.max(...validRanks, avgRank);
 
-  const safeCeiling = Math.min(avgRank, latestRank);
+  const safeCeiling = latestRank > 0 ? Math.min(avgRank, latestRank) : avgRank;
   const targetCeiling = Math.max(widestYearRank * 1.1, avgRank + 800);
   const dreamCeiling = Math.max(widestYearRank * 1.55, avgRank + 3500);
 
   let safetyCategory = null;
-  if (effectiveValue <= safeCeiling || effectiveValue <= avgRank * 0.92) safetyCategory = 'Safe';
+  if (effectiveValue <= safeCeiling) safetyCategory = 'Safe';
   else if (effectiveValue <= targetCeiling) safetyCategory = 'Target';
   else if (effectiveValue <= dreamCeiling || allowExtendedDream) safetyCategory = 'Dream';
   else return { included: false };
@@ -491,8 +494,29 @@ function evaluateCollegePrediction(
   };
 }
 
+function inferCollegeCourse(collegeName = '', examName = '', explicitCourse = '') {
+  const cleanExplicit = sanitizeStr(explicitCourse || '', 60);
+  if (cleanExplicit && !/^all(?:\s+courses?)?$/i.test(cleanExplicit)) {
+    return cleanExplicit;
+  }
+  const n = String(collegeName || '').toLowerCase();
+  const e = String(examName || '').toLowerCase();
+  if (/\b(bams|ayurved|ayurvedic)\b/.test(n)) return 'BAMS';
+  if (/\b(bhms|homoeo|homeopath)\b/.test(n)) return 'BHMS';
+  if (/\b(bums|unani)\b/.test(n)) return 'BUMS';
+  if (/\b(bds|dental)\b/.test(n)) return 'BDS';
+  if (/\b(nursing|b\.?sc\.?\s*nurs)\b/.test(n)) return 'B.Sc Nursing';
+  if (/\b(b\.?pharm|pharmacy)\b/.test(n)) return 'B.Pharm';
+  if (/\b(mbbs|medical|aiims|jipmer|esic|afmc|gmc|medical\s+college)\b/.test(n)) {
+    return /12|board|cuet/.test(e) ? 'UG Degree / 12th' : 'MBBS';
+  }
+  if (/12|board|cuet|ug/.test(e)) return 'UG Degree / 12th';
+  return 'MBBS';
+}
+
 module.exports = {
   SUPPORTED_YEARS,
+  inferCollegeCourse,
   estimateRankFromMarks,
   estimateRankFromMarksUsingDb,
   sanitizeStr,
