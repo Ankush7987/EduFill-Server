@@ -3,6 +3,7 @@ const router = express.Router();
 const multer = require('multer');
 const path = require('path');
 const { verifyAdminAccess } = require('../middleware/adminAuth');
+const { publicHeavyLimiter } = require('../middleware/securityMiddleware');
 
 const MAX_PDF_UPLOAD_BYTES = Number(process.env.MAX_PDF_UPLOAD_BYTES || 50 * 1024 * 1024);
 const upload = multer({
@@ -45,11 +46,17 @@ const {
   updateCollegeCutoff,
   deleteCollegeCutoff,
 } = require('../controllers/collegeCutoffController');
-const { getPredictions, getDropdownOptions, getPredictorMeta } = require('../controllers/predictController');
+const {
+  getPredictions,
+  getDropdownOptions,
+  getPredictorMeta,
+  getCollegeCutoffDetail,
+} = require('../controllers/predictController');
 
-router.post('/predict', getPredictions);
-router.post('/dropdown', getDropdownOptions);
-router.get('/meta', getPredictorMeta);
+router.post('/predict', publicHeavyLimiter, getPredictions);
+router.post('/dropdown', publicHeavyLimiter, getDropdownOptions);
+router.get('/meta', publicHeavyLimiter, getPredictorMeta);
+router.get('/cutoff-detail/:id', publicHeavyLimiter, getCollegeCutoffDetail);
 
 // College data is public to read through the predictor, but every management
 // operation is server-side-admin-only. A hidden frontend route is not security.

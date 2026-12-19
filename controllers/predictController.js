@@ -44,8 +44,10 @@ class BoundedTtlCache {
 }
 
 const predictionCache = new BoundedTtlCache({ ttlMs: 10 * 60_000, maxEntries: 5_000 });
+const collegeDetailCache = new BoundedTtlCache({ ttlMs: 10 * 60_000, maxEntries: 1_500 });
 const dropdownCache = new BoundedTtlCache({ ttlMs: 10 * 60_000, maxEntries: 2_000 });
 const metaCache = new BoundedTtlCache({ ttlMs: 10 * 60_000, maxEntries: 10 });
+const isValidObjectId = (v) => /^[0-9a-fA-F]{24}$/.test(String(v || ''));
 
 const sanitizeText = (value, maxLength = 100) =>
   String(value ?? '')
@@ -94,8 +96,16 @@ function parseV2PredictRequest(body = {}) {
   const state = sanitizeText(body.state || '', 120);
   const district = sanitizeText(body.district || '', 120);
   const city = sanitizeText(body.city || '', 120);
+  const rawPage = Number(body.page || 1);
+  const page = Number.isFinite(rawPage) ? Math.min(500, Math.max(1, Math.round(rawPage))) : 1;
   const rawLimit = Number(body.limit || 100);
-  const limit = Number.isFinite(rawLimit) ? Math.min(200, Math.max(10, Math.round(rawLimit))) : 100;
+  const limit = Number.isFinite(rawLimit) ? Math.min(200, Math.max(1, Math.round(rawLimit))) : 100;
+  const rawSafety = sanitizeText(body.safetyFilter || 'All', 20);
+  const safetyFilter = ['All', 'Safe', 'Target', 'Dream'].includes(rawSafety) ? rawSafety : 'All';
+  const rawSort = sanitizeText(body.sortBy || 'safety', 20).toLowerCase();
+  const sortBy = ['safety', 'rank', 'marks'].includes(rawSort) ? rawSort : 'safety';
+  const search = sanitizeText(body.search || '', 80).toLowerCase();
+  const compact = Boolean(body.compact);
 
   if (!Number.isFinite(value) || value <= 0 || value > 10_000_000) {
     throw Object.assign(
@@ -108,7 +118,22 @@ function parseV2PredictRequest(body = {}) {
     );
   }
 
-  return { examName, mode, value, category, quota, state, district, city, limit };
+  return {
+    examName,
+    mode,
+    value,
+    category,
+    quota,
+    state,
+    district,
+    city,
+    page,
+    limit,
+    safetyFilter,
+    sortBy,
+    search,
+    compact,
+  };
 }
 
 function isWildcardLocation(val = '') {
@@ -275,168 +300,234 @@ async function fallbackLegacyCollegeMatches(input) {
 
 async function handleV2Prediction(req, res) {
   const input = parseV2PredictRequest(req.body);
-  const cacheKey = `v2::${JSON.stringify(input)}`;
-  const cached = predictionCache.get(cacheKey);
-  if (cached) return res.status(200).json(cached);
-
-  const strictQuery = buildCollegeCutoffQuery(input, { includeState: true, includeLocation: true });
-  let docs = await CollegeCutoff.find(strictQuery).lean();
-  let isFallback = false;
-  let fallbackReason = null;
-
-  // For rank-based exams (like NEET) searched in Marks-wise mode:
-  // First calculate student's estimated Rank using DB 5-year marks-to-rank averages, then predict Rank-wise!
-  const isPercentageExam = /12th|board|percent/i.test(input.examName);
-  let effectiveMode = input.mode;
-  let effectiveValue = input.value;
-  let calculatedRank = null;
-  let rankCalculationSource = null;
-
-  if (input.mode === 'marks' && !isPercentageExam) {
-    let calibrationDocs = docs;
-    if (calibrationDocs.length < 15) {
-      try {
-        const examQuery = buildCollegeCutoffQuery(input, { includeState: false, includeLocation: false });
-        const examDocs = await CollegeCutoff.find(examQuery)
-          .select('yearlyCutoffs')
-          .limit(1_000)
-          .lean();
-        if (Array.isArray(examDocs) && examDocs.length > calibrationDocs.length) {
-          calibrationDocs = examDocs;
-        }
-      } catch {}
-    }
-    const calibrated = estimateRankFromMarksUsingDb(input.value, calibrationDocs, input.category);
-    calculatedRank = calibrated.estimatedRank;
-    rankCalculationSource = calibrated.source;
-    effectiveMode = 'rank';
-    effectiveValue = calculatedRank;
-  }
-
-  // 1st pass: strict match on state, city/district, category & quota
-  let result = scoreCutoffsList(docs, {
-    mode: effectiveMode,
-    value: effectiveValue,
+  const baseCacheKey = `v2_base::${JSON.stringify({
+    examName: input.examName,
+    mode: input.mode,
+    value: input.value,
     category: input.category,
     quota: input.quota,
-    examName: input.examName,
-  });
+    state: input.state,
+    district: input.district,
+    city: input.city,
+  })}`;
 
-  // 2nd pass: if 0 matches and CollegeCutoff docs exist, relax city->state->all or quota/category smoothly
-  if (result.matched.length === 0) {
-    if (!docs.length && !isWildcardLocation(input.state) && (!isWildcardLocation(input.district) || !isWildcardLocation(input.city))) {
-      docs = await CollegeCutoff.find(
-        buildCollegeCutoffQuery(input, { includeState: true, includeLocation: false })
-      ).lean();
-      if (docs.length) {
-        isFallback = true;
-        fallbackReason = 'city_expanded_to_state';
+  let baseResult = predictionCache.get(baseCacheKey);
+
+  if (!baseResult) {
+    const strictQuery = buildCollegeCutoffQuery(input, { includeState: true, includeLocation: true });
+    let docs = await CollegeCutoff.find(strictQuery).lean();
+    let isFallback = false;
+    let fallbackReason = null;
+
+    // For rank-based exams (like NEET) searched in Marks-wise mode:
+    // First calculate student's estimated Rank using DB 5-year marks-to-rank averages, then predict Rank-wise!
+    const isPercentageExam = /12th|board|percent/i.test(input.examName);
+    let effectiveMode = input.mode;
+    let effectiveValue = input.value;
+    let calculatedRank = null;
+    let rankCalculationSource = null;
+
+    if (input.mode === 'marks' && !isPercentageExam) {
+      let calibrationDocs = docs;
+      if (calibrationDocs.length < 15) {
+        try {
+          const examQuery = buildCollegeCutoffQuery(input, { includeState: false, includeLocation: false });
+          const examDocs = await CollegeCutoff.find(examQuery)
+            .select('yearlyCutoffs')
+            .limit(1_000)
+            .lean();
+          if (Array.isArray(examDocs) && examDocs.length > calibrationDocs.length) {
+            calibrationDocs = examDocs;
+          }
+        } catch {}
       }
+      const calibrated = estimateRankFromMarksUsingDb(input.value, calibrationDocs, input.category);
+      calculatedRank = calibrated.estimatedRank;
+      rankCalculationSource = calibrated.source;
+      effectiveMode = 'rank';
+      effectiveValue = calculatedRank;
     }
 
-    if (!docs.length && (!isWildcardLocation(input.state) || !isWildcardLocation(input.district) || !isWildcardLocation(input.city))) {
-      docs = await CollegeCutoff.find(
-        buildCollegeCutoffQuery(input, { includeState: false, includeLocation: false })
-      ).lean();
-      if (docs.length) {
-        isFallback = true;
-        fallbackReason = 'location_expanded';
-      }
-    }
-
-    if (docs.length) {
-      // Relax quota first
-      result = scoreCutoffsList(docs, {
-        mode: effectiveMode,
-        value: effectiveValue,
-        category: input.category,
-        quota: input.quota,
-        examName: input.examName,
-        allowQuotaFallback: true,
-      });
-      if (result.matched.length) {
-        isFallback = true;
-        fallbackReason = fallbackReason || 'quota_expanded';
-      }
-    }
-
-    if (docs.length && result.matched.length === 0) {
-      // Relax category + dream ceiling so student can inspect closest colleges from uploaded data
-      result = scoreCutoffsList(docs, {
-        mode: effectiveMode,
-        value: effectiveValue,
-        category: input.category,
-        quota: input.quota,
-        examName: input.examName,
-        allowQuotaFallback: true,
-        allowCategoryFallback: true,
-        allowExtendedDream: true,
-      });
-      if (result.matched.length) {
-        isFallback = true;
-        fallbackReason = 'extended_reach';
-      }
-    }
-  }
-
-  // 3rd pass: if CollegeCutoff collection is empty or has no exam match, bridge legacy `College` docs seamlessly
-  if (result.matched.length === 0) {
-    const legacyResult = await fallbackLegacyCollegeMatches({
-      ...input,
+    // 1st pass: strict match on state, city/district, category & quota
+    let result = scoreCutoffsList(docs, {
       mode: effectiveMode,
       value: effectiveValue,
+      category: input.category,
+      quota: input.quota,
+      examName: input.examName,
     });
-    if (legacyResult?.matched?.length) {
-      result = legacyResult;
-      isFallback = true;
-      fallbackReason = 'legacy_colleges';
+
+    // 2nd pass: if 0 matches and CollegeCutoff docs exist, relax city->state->all or quota/category smoothly
+    if (result.matched.length === 0) {
+      if (!docs.length && !isWildcardLocation(input.state) && (!isWildcardLocation(input.district) || !isWildcardLocation(input.city))) {
+        docs = await CollegeCutoff.find(
+          buildCollegeCutoffQuery(input, { includeState: true, includeLocation: false })
+        ).lean();
+        if (docs.length) {
+          isFallback = true;
+          fallbackReason = 'city_expanded_to_state';
+        }
+      }
+
+      if (!docs.length && (!isWildcardLocation(input.state) || !isWildcardLocation(input.district) || !isWildcardLocation(input.city))) {
+        docs = await CollegeCutoff.find(
+          buildCollegeCutoffQuery(input, { includeState: false, includeLocation: false })
+        ).lean();
+        if (docs.length) {
+          isFallback = true;
+          fallbackReason = 'location_expanded';
+        }
+      }
+
+      if (docs.length) {
+        // Relax quota first
+        result = scoreCutoffsList(docs, {
+          mode: effectiveMode,
+          value: effectiveValue,
+          category: input.category,
+          quota: input.quota,
+          examName: input.examName,
+          allowQuotaFallback: true,
+        });
+        if (result.matched.length) {
+          isFallback = true;
+          fallbackReason = fallbackReason || 'quota_expanded';
+        }
+      }
+
+      if (docs.length && result.matched.length === 0) {
+        // Relax category + dream ceiling so student can inspect closest colleges from uploaded data
+        result = scoreCutoffsList(docs, {
+          mode: effectiveMode,
+          value: effectiveValue,
+          category: input.category,
+          quota: input.quota,
+          examName: input.examName,
+          allowQuotaFallback: true,
+          allowCategoryFallback: true,
+          allowExtendedDream: true,
+        });
+        if (result.matched.length) {
+          isFallback = true;
+          fallbackReason = 'extended_reach';
+        }
+      }
     }
+
+    // 3rd pass: if CollegeCutoff collection is empty or has no exam match, bridge legacy `College` docs seamlessly
+    if (result.matched.length === 0) {
+      const legacyResult = await fallbackLegacyCollegeMatches({
+        ...input,
+        mode: effectiveMode,
+        value: effectiveValue,
+      });
+      if (legacyResult?.matched?.length) {
+        result = legacyResult;
+        isFallback = true;
+        fallbackReason = 'legacy_colleges';
+      }
+    }
+
+    const tierOrder = { Safe: 0, Target: 1, Dream: 2 };
+    result.matched.sort((a, b) => {
+      const tDiff = (tierOrder[a.safetyCategory] ?? 3) - (tierOrder[b.safetyCategory] ?? 3);
+      if (tDiff !== 0) return tDiff;
+      if (effectiveMode === 'marks') {
+        return (
+          Number(b.categoryAverageCutoff?.marks || 0) -
+          Number(a.categoryAverageCutoff?.marks || 0)
+        );
+      }
+      return (
+        (Number(a.categoryAverageCutoff?.rank) || Number.MAX_SAFE_INTEGER) -
+        (Number(b.categoryAverageCutoff?.rank) || Number.MAX_SAFE_INTEGER)
+      );
+    });
+
+    baseResult = {
+      isFallback,
+      fallbackReason,
+      effectiveMode,
+      calculatedRank,
+      rankCalculationSource,
+      safeCount: result.safeCount,
+      targetCount: result.targetCount,
+      dreamCount: result.dreamCount,
+      matched: result.matched,
+    };
+    predictionCache.set(baseCacheKey, baseResult);
   }
 
-  const tierOrder = { Safe: 0, Target: 1, Dream: 2 };
-  result.matched.sort((a, b) => {
-    const tDiff = (tierOrder[a.safetyCategory] ?? 3) - (tierOrder[b.safetyCategory] ?? 3);
-    if (tDiff !== 0) return tDiff;
-    if (effectiveMode === 'marks') {
-      return (
+  let filtered = baseResult.matched;
+  if (input.safetyFilter !== 'All') {
+    filtered = filtered.filter((c) => c.safetyCategory === input.safetyFilter);
+  }
+  if (input.search) {
+    filtered = filtered.filter((c) =>
+      `${c.collegeName} ${c.state} ${c.city} ${c.district} ${c.examName}`
+        .toLowerCase()
+        .includes(input.search)
+    );
+  }
+
+  if (input.sortBy === 'rank') {
+    filtered = [...filtered].sort(
+      (a, b) =>
+        (Number(a.categoryAverageCutoff?.rank) || Number.MAX_SAFE_INTEGER) -
+        (Number(b.categoryAverageCutoff?.rank) || Number.MAX_SAFE_INTEGER)
+    );
+  } else if (input.sortBy === 'marks') {
+    filtered = [...filtered].sort(
+      (a, b) =>
         Number(b.categoryAverageCutoff?.marks || 0) -
         Number(a.categoryAverageCutoff?.marks || 0)
-      );
-    }
-    return (
-      (Number(a.categoryAverageCutoff?.rank) || Number.MAX_SAFE_INTEGER) -
-      (Number(b.categoryAverageCutoff?.rank) || Number.MAX_SAFE_INTEGER)
     );
-  });
+  }
 
-  const sliced = result.matched.slice(0, input.limit);
-  const response = {
+  const totalFiltered = filtered.length;
+  const totalPages = Math.max(1, Math.ceil(totalFiltered / input.limit));
+  const offset = (input.page - 1) * input.limit;
+  const pagedRaw = filtered.slice(offset, offset + input.limit);
+
+  const colleges = input.compact
+    ? pagedRaw.map(({ yearlyCutoffs: _yc, ...rest }) => ({
+        ...rest,
+        hasFullCutoffs: Array.isArray(_yc) && _yc.length > 0,
+      }))
+    : pagedRaw;
+
+  return res.status(200).json({
     success: true,
     schemaVersion: 'v2_5yr',
-    isFallback,
-    fallbackReason,
+    isFallback: baseResult.isFallback,
+    fallbackReason: baseResult.fallbackReason,
     mode: input.mode,
-    effectiveMode,
-    calculatedRank,
-    rankCalculationSource,
+    effectiveMode: baseResult.effectiveMode,
+    calculatedRank: baseResult.calculatedRank,
+    rankCalculationSource: baseResult.rankCalculationSource,
     examName: input.examName,
     value: input.value,
     state: input.state || '',
     category: input.category,
     quota: input.quota,
-    totalFound: result.matched.length,
+    totalFound: baseResult.matched.length,
     summary: {
-      totalFound: result.matched.length,
-      returnedCount: sliced.length,
-      safeCount: result.safeCount,
-      targetCount: result.targetCount,
-      dreamCount: result.dreamCount,
+      totalFound: baseResult.matched.length,
+      filteredFound: totalFiltered,
+      returnedCount: colleges.length,
+      safeCount: baseResult.safeCount,
+      targetCount: baseResult.targetCount,
+      dreamCount: baseResult.dreamCount,
     },
-    colleges: sliced,
-  };
-
-  predictionCache.set(cacheKey, response);
-  return res.status(200).json(response);
+    pagination: {
+      page: input.page,
+      limit: input.limit,
+      totalItems: totalFiltered,
+      totalPages,
+      hasMore: offset + colleges.length < totalFiltered,
+    },
+    colleges,
+  });
 }
 
 // ============================================================================
@@ -919,8 +1010,57 @@ exports.getPredictorMeta = async (_req, res) => {
   }
 };
 
+exports.getCollegeCutoffDetail = async (req, res) => {
+  try {
+    const id = sanitizeText(req.params?.id || '', 40);
+    if (!isValidObjectId(id)) {
+      return res.status(400).json({ success: false, message: 'Invalid college identifier.' });
+    }
+
+    const cached = collegeDetailCache.get(id);
+    if (cached) {
+      res.setHeader('Cache-Control', 'public, max-age=300');
+      return res.status(200).json(cached);
+    }
+
+    const doc = await CollegeCutoff.findById(id)
+      .select('collegeName state district city examName officialWebsiteUrl yearlyCutoffs averageCutoff trend')
+      .lean();
+
+    if (!doc) {
+      return res.status(404).json({ success: false, message: 'College cutoff record not found.' });
+    }
+
+    const payload = {
+      success: true,
+      college: {
+        id: String(doc._id),
+        collegeName: doc.collegeName,
+        state: doc.state || '',
+        district: doc.district || '',
+        city: doc.city || '',
+        examName: doc.examName || 'NEET',
+        officialWebsiteUrl: doc.officialWebsiteUrl || '',
+        yearlyCutoffs: Array.isArray(doc.yearlyCutoffs)
+          ? [...doc.yearlyCutoffs].sort((a, b) => Number(b.year || 0) - Number(a.year || 0))
+          : [],
+        averageCutoff: doc.averageCutoff || { rank: 0, marks: 0 },
+        trend: doc.trend || 'STABLE',
+      },
+    };
+
+    collegeDetailCache.set(id, payload);
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    return res.status(200).json(payload);
+  } catch (error) {
+    console.error('College detail error:', error);
+    return res.status(500).json({ success: false, message: 'Unable to load college cutoff details.' });
+  }
+};
+
 exports.clearPredictorCaches = () => {
   predictionCache.clear();
+  collegeDetailCache.clear();
   dropdownCache.clear();
   metaCache.clear();
 };

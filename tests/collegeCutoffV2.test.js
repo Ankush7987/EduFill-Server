@@ -148,6 +148,14 @@ async function runControllerSuite() {
       }
       return { upsertedCount, matchedCount, modifiedCount: matchedCount };
     },
+    findById(id) {
+      const found = cutoffStore.find((d) => String(d._id) === String(id)) || null;
+      const chain = {
+        select() { return chain; },
+        async lean() { return found; },
+      };
+      return chain;
+    },
     findByIdAndUpdate(id, update) {
       const idx = cutoffStore.findIndex((d) => String(d._id) === String(id));
       const updated = idx === -1 ? null : (cutoffStore[idx] = { ...cutoffStore[idx], ...update.$set });
@@ -172,6 +180,8 @@ async function runControllerSuite() {
     new Promise((resolve) => {
       const res = Object.assign(new EventEmitter(), {
         statusCode: 200,
+        headers: {},
+        setHeader(k, v) { this.headers[k] = v; return this; },
         status(code) { this.statusCode = code; return this; },
         json(payload) { this.body = payload; resolve(this); return this; },
       });
@@ -205,6 +215,38 @@ async function runControllerSuite() {
   assert.equal(rankPred.body.colleges[0].state, 'Madhya Pradesh');
   assert.equal(rankPred.body.colleges[0].officialWebsiteUrl, 'https://www.mgmmcindore.in');
   assert.equal(rankPred.body.colleges[0].yearlyCutoffs.length, 5);
+
+  const pagedCompactPred = await invoke(predictCtrl.getPredictions, {
+    body: {
+      examName: 'NEET',
+      mode: 'rank',
+      value: 7500,
+      category: 'General',
+      quota: 'Home State',
+      state: 'Madhya Pradesh',
+      page: 1,
+      limit: 1,
+      compact: true,
+    },
+  });
+  assert.equal(pagedCompactPred.statusCode, 200);
+  assert.equal(pagedCompactPred.body.colleges.length, 1);
+  assert.equal(pagedCompactPred.body.colleges[0].yearlyCutoffs, undefined);
+  assert.equal(pagedCompactPred.body.colleges[0].matchedYearlyCutoffs.length, 5);
+  assert.equal(pagedCompactPred.body.pagination.page, 1);
+  assert.equal(pagedCompactPred.body.pagination.limit, 1);
+  assert.equal(pagedCompactPred.body.pagination.hasMore, false);
+
+  const badDetailRes = await invoke(predictCtrl.getCollegeCutoffDetail, {
+    params: { id: 'not-an-object-id' },
+  });
+  assert.equal(badDetailRes.statusCode, 400);
+
+  const goodDetailRes = await invoke(predictCtrl.getCollegeCutoffDetail, {
+    params: { id: cutoffStore[0]._id },
+  });
+  assert.equal(goodDetailRes.statusCode, 200);
+  assert.equal(goodDetailRes.body.college.yearlyCutoffs.length, 5);
 
   const marksPred = await invoke(predictCtrl.getPredictions, {
     body: { examName: 'NEET', mode: 'marks', value: 650, category: 'General', quota: 'Home State', state: 'Madhya Pradesh' },
