@@ -510,7 +510,12 @@ app.use(sanitizeRequestInputs);
 app.use(compression({
   threshold: 1024,
   filter: (req, res) => {
-    if (req.headers.accept === 'text/event-stream') return false;
+    if (
+      String(req.headers.accept || '').includes('text/event-stream') ||
+      (req.path && req.path.endsWith('/stream'))
+    ) {
+      return false;
+    }
     return compression.filter(req, res);
   },
 }));

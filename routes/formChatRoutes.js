@@ -177,6 +177,16 @@ async function pulseFirestoreChatSignal(booking, extra = {}, firestoreOverride =
     if (booking.bookingCollection === 'LiveRequest') {
       const fsId = String(raw.firebaseRequestId || booking.bookingId || '').trim();
       if (fsId) fsTargets.push(db.collection('Live_Form_Requests').doc(fsId));
+
+      const mirrored = await db
+        .collection('Other_Students')
+        .where('liveRequestId', '==', booking.bookingId)
+        .limit(3)
+        .get()
+        .catch(() => null);
+      if (mirrored && !mirrored.empty) {
+        mirrored.docs.forEach((d) => fsTargets.push(d.ref));
+      }
     } else if (booking.bookingCollection) {
       fsTargets.push(db.collection(booking.bookingCollection).doc(booking.bookingId));
     }
@@ -339,8 +349,11 @@ router.get('/:bookingId/stream', chatStreamLimiter, async (req, res) => {
     const writeEvent = (eventName, payload) => {
       if (res.writableEnded || res.destroyed) return;
       res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+      res.flush?.();
     };
 
+    res.write(': connected\n\n');
+    res.flush?.();
     writeEvent('session', serializeSession(initialSession, booking, actorRole));
 
     const channel = `session-updated:${booking.bookingId}`;
