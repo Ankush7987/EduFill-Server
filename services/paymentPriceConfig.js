@@ -346,10 +346,51 @@ function resolveServerAmountPaise({
   };
 }
 
+function matchCorePortalKey({ examId = '', slug = '', title = '', key = '' } = {}) {
+  const idLower = String(examId || '').trim().toLowerCase();
+  const slugLower = String(slug || '').trim().toLowerCase();
+  const titleNorm = normalizeServiceKey(title || '');
+  const keyLower = String(key || '').trim().toLowerCase();
+
+  for (const core of CORE_PORTAL_EXAMS) {
+    if (idLower === core.examId || slugLower === core.slug || keyLower === core.key) {
+      return core.key;
+    }
+    if (core.key === 'neet' && (/\bneet\b/.test(titleNorm) || titleNorm.includes('neet ug'))) {
+      return 'neet';
+    }
+    if (core.key === 'jee' && (/\bjee\b/.test(titleNorm) || titleNorm.includes('jee main'))) {
+      return 'jee';
+    }
+    if (core.key === 'cuet' && (/\bcuet\b/.test(titleNorm) || titleNorm.includes('cuet ug'))) {
+      return 'cuet';
+    }
+    if (
+      core.key === 'govt-college' &&
+      (titleNorm.includes('govt college') || titleNorm.includes('government college'))
+    ) {
+      return 'govt-college';
+    }
+  }
+  return null;
+}
+
+function isCoreExamAllowedByFlags({ examId = '', slug = '', title = '', key = '', liveExamFlags = null, respectLiveFlags = true } = {}) {
+  if (!respectLiveFlags || !liveExamFlags) return true;
+  const matchedCoreKey = matchCorePortalKey({ examId, slug, title, key });
+  if (!matchedCoreKey) return true;
+  return liveExamFlags[matchedCoreKey] === true;
+}
+
 /**
  * Joins live website Exam records with Admin-saved PaymentConfig examPricingConfigs.
  */
-function buildAllExamPricingCatalog({ exams = [], configDoc = null, liveExamFlags = null } = {}) {
+function buildAllExamPricingCatalog({
+  exams = [],
+  configDoc = null,
+  liveExamFlags = null,
+  respectLiveFlags = true,
+} = {}) {
   const defaultFillup = getEffectiveFillupChargePaise(configDoc);
   const items = [];
   const seenKeys = new Set();
@@ -359,6 +400,17 @@ function buildAllExamPricingCatalog({ exams = [], configDoc = null, liveExamFlag
     const idStr = String(examDoc._id || examDoc.id || '');
     const title = String(examDoc.title || examDoc.examName || '').trim();
     if (!title) continue;
+    if (
+      !isCoreExamAllowedByFlags({
+        examId: idStr,
+        slug: examDoc.slug || '',
+        title,
+        liveExamFlags,
+        respectLiveFlags,
+      })
+    ) {
+      continue;
+    }
     seenKeys.add(idStr);
     seenNormalizedTitles.add(normalizeServiceKey(title));
 
@@ -411,8 +463,12 @@ function buildAllExamPricingCatalog({ exams = [], configDoc = null, liveExamFlag
       exam: core.title,
       serviceType: core.key,
     });
-    const isEnabledInSettings = liveExamFlags ? Boolean(liveExamFlags[core.key]) : core.key === 'neet';
-    if (!isEnabledInSettings && !schedule) continue;
+    const isEnabledInSettings = liveExamFlags ? liveExamFlags[core.key] === true : core.key === 'neet';
+    if (respectLiveFlags) {
+      if (!isEnabledInSettings) continue;
+    } else if (!isEnabledInSettings && !schedule) {
+      continue;
+    }
 
     seenKeys.add(core.examId);
     seenNormalizedTitles.add(normCoreTitle);
@@ -450,6 +506,17 @@ function buildAllExamPricingCatalog({ exams = [], configDoc = null, liveExamFlag
     const sid = String(sched?.examId || '').trim();
     const stitle = String(sched?.title || '').trim();
     if (!sid || !stitle) continue;
+    if (
+      !isCoreExamAllowedByFlags({
+        examId: sid,
+        slug: sched.slug || '',
+        title: stitle,
+        liveExamFlags,
+        respectLiveFlags,
+      })
+    ) {
+      continue;
+    }
     if (seenKeys.has(sid) || seenNormalizedTitles.has(normalizeServiceKey(stitle))) continue;
     seenKeys.add(sid);
 
@@ -490,4 +557,6 @@ module.exports = {
   getEffectivePayoutPerFormPaise,
   resolveServerAmountPaise,
   buildAllExamPricingCatalog,
+  matchCorePortalKey,
+  isCoreExamAllowedByFlags,
 };

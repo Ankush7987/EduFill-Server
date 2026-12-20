@@ -816,8 +816,8 @@ async function fetchLiveExamFlagsSafe(appLocalsFirestore = null) {
       db.collection('PlatformSettings').doc('examControls').get().catch(() => null),
     ]);
     const merged = {
-      ...(ctrlSnap?.exists ? ctrlSnap.data() || {} : {}),
       ...(liveSnap?.exists ? liveSnap.data() || {} : {}),
+      ...(ctrlSnap?.exists ? ctrlSnap.data() || {} : {}),
     };
     return Object.keys(merged).length > 0 ? merged : null;
   } catch (_) {
@@ -847,7 +847,12 @@ router.get('/dashboard/exam-fees', requireUserAuth, requireAgent, dashboardLimit
       success: true,
       categories: EXAM_FEE_CATEGORIES,
       defaultFillupChargePaise: getEffectiveFillupChargePaise(configDoc),
-      exams: buildAllExamPricingCatalog({ exams, configDoc, liveExamFlags }),
+      exams: buildAllExamPricingCatalog({
+        exams,
+        configDoc,
+        liveExamFlags,
+        respectLiveFlags: false,
+      }),
     });
   } catch (err) {
     console.error('Load admin exam fees error:', err?.message || 'error');

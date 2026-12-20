@@ -149,8 +149,8 @@ async function fetchLiveExamFlagsSafe(appLocalsFirestore = null) {
       db.collection('PlatformSettings').doc('examControls').get().catch(() => null),
     ]);
     const merged = {
-      ...(ctrlSnap?.exists ? ctrlSnap.data() || {} : {}),
       ...(liveSnap?.exists ? liveSnap.data() || {} : {}),
+      ...(ctrlSnap?.exists ? ctrlSnap.data() || {} : {}),
     };
     return Object.keys(merged).length > 0 ? merged : null;
   } catch (_) {
@@ -176,10 +176,16 @@ router.get('/pricing', async (req, res) => {
       fetchLiveExamFlagsSafe(req.app?.locals?.firestore),
     ]);
 
-    const catalog = buildAllExamPricingCatalog({ exams, configDoc, liveExamFlags });
+    const catalog = buildAllExamPricingCatalog({
+      exams,
+      configDoc,
+      liveExamFlags,
+      respectLiveFlags: true,
+    });
     return res.status(200).json({
       success: true,
       mode: getRazorpayMode(),
+      liveExamFlags: liveExamFlags || null,
       categories: EXAM_FEE_CATEGORIES,
       defaultFillupChargePaise: getEffectiveFillupChargePaise(configDoc),
       exams: catalog,
