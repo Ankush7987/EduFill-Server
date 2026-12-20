@@ -492,7 +492,7 @@ app.post(
 
 // ── Body parsers (tight global 512kb default; larger limits only where required) ─
 app.use('/api/remove-bg', express.json({ limit: process.env.REMOVE_BG_BODY_LIMIT || '10mb' }));
-app.use(['/api/blogs', '/api/exams', '/api/colleges'], express.json({ limit: '2mb' }));
+app.use(['/api/blogs', '/api/exams', '/api/colleges', '/api/form-chat'], express.json({ limit: '2mb' }));
 app.use(
   express.json({
     limit: process.env.JSON_BODY_LIMIT || '512kb',
@@ -578,6 +578,7 @@ app.use('/api/admin/results', (req, res, next) => require('./routes/resultRoutes
 app.use('/api/profile',       lazyRoute('./routes/profileRoutes'));
 app.use('/api/auth',          lazyRoute('./routes/authCheckRoutes'));
 app.use('/api/live',          lazyRoute('./routes/liveConnectRoutes'));
+app.use('/api/form-chat',     lazyRoute('./routes/formChatRoutes'));
 app.use('/api/notifications', lazyRoute('./routes/notificationRoutes'));
 app.use('/api/remove-bg',     lazyRoute('./routes/bgRemoveRoutes'));
 app.use('/api/chat',          lazyRoute('./routes/chatRoutes'));
