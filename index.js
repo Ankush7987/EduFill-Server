@@ -427,7 +427,7 @@ const corsOptions = {
   credentials:          true,
   methods:              ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   allowedHeaders:       [
-    'Content-Type', 'Authorization',
+    'Content-Type', 'Authorization', 'Cache-Control', 'Pragma',
     'x-user-id', 'x-user-email', 'x-user-phone',
     'x-agent-id', 'x-agent-name', 'x-requested-with',
   ],

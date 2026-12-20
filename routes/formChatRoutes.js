@@ -533,8 +533,23 @@ router.post('/:bookingId/progress', chatWriteLimiter, async (req, res) => {
       return res.status(400).json({ success: false, message: 'Invalid progress stage.' });
     }
 
-    const note = sanitizeText(req.body?.note || STAGE_LABELS[stage].defaultNote, 300);
     const session = await getOrCreateSession(booking);
+    const isFormCompleted = ['completed', 'filled'].includes(
+      String(booking?.status || booking?.rawRecord?.status || '').toLowerCase()
+    );
+    const currentStageKey = isFormCompleted ? 'submitted' : session.progressStage || 'assigned';
+    const currentStep = STAGE_LABELS[currentStageKey]?.step || 1;
+    const nextStep = STAGE_LABELS[stage].step;
+
+    if (nextStep < currentStep) {
+      return res.status(400).json({
+        success: false,
+        code: 'STAGE_REGRESSION_BLOCKED',
+        message: `Form progress cannot move backward from "${STAGE_LABELS[currentStageKey]?.title || currentStageKey}" to "${STAGE_LABELS[stage].title}".`,
+      });
+    }
+
+    const note = sanitizeText(req.body?.note || STAGE_LABELS[stage].defaultNote, 300);
     const senderName =
       booking.assignedAgentName || sanitizeText(req.auth?.name || '', 80) || 'Edufills Expert';
 

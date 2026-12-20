@@ -144,7 +144,7 @@ const formChatRoutes = require('../routes/formChatRoutes');
     });
     assert.equal(stuStageRes.status, 403);
 
-    // 3. Assigned expert updates progress stage cleanly
+    // 3. Assigned expert updates progress stage cleanly & backward regression is blocked (400)
     const agStageRes = await fetch(`${baseUrl}/65f111111111111111111111/progress`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-agent-1' },
@@ -153,7 +153,16 @@ const formChatRoutes = require('../routes/formChatRoutes');
     assert.equal(agStageRes.status, 200);
     const agStageJson = await agStageRes.json();
     assert.equal(agStageJson.session.progressStage, 'otp_verification');
-    console.log('PASS | 2. Progress stage protected from student (403) & updated by expert (200)');
+
+    const regressStageRes = await fetch(`${baseUrl}/65f111111111111111111111/progress`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-agent-1' },
+      body: JSON.stringify({ stage: 'filling_details', note: 'Try going back' }),
+    });
+    assert.equal(regressStageRes.status, 400);
+    const regressStageJson = await regressStageRes.json();
+    assert.equal(regressStageJson.code, 'STAGE_REGRESSION_BLOCKED');
+    console.log('PASS | 2. Progress stage protected from student (403), updated by expert (200), & forward-only locked (400)');
 
     // 4. Student shares AES-256-GCM encrypted OTP; DB holds cipher (not plaintext); Expert decrypts & burns OTP
     const otpRes = await fetch(`${baseUrl}/65f111111111111111111111/message`, {
