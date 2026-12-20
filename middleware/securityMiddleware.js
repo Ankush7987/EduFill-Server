@@ -132,7 +132,12 @@ function createInflightGuard({
   }
 
   return (req, res, next) => {
-    if (req.method === 'OPTIONS' || req.path === '/health' || req.path === '/api/health') {
+    if (
+      req.method === 'OPTIONS' ||
+      req.path === '/health' ||
+      req.path === '/api/health' ||
+      (req.path && req.path.endsWith('/stream'))
+    ) {
       return next();
     }
 
@@ -165,7 +170,11 @@ const burstLimiter = rateLimit({
   max: Number(process.env.BURST_RATE_LIMIT_MAX || 60),
   standardHeaders: true,
   legacyHeaders: false,
-  skip: (req) => req.method === 'OPTIONS' || req.path === '/health' || req.path === '/api/health',
+  skip: (req) =>
+    req.method === 'OPTIONS' ||
+    req.path === '/health' ||
+    req.path === '/api/health' ||
+    (req.path && req.path.endsWith('/stream')),
   message: {
     success: false,
     message: 'Too many requests in a short burst. Please slow down and try again.',
@@ -178,7 +187,7 @@ const globalApiLimiter = rateLimit({
   max: Number(process.env.API_RATE_LIMIT_MAX || 500),
   standardHeaders: true,
   legacyHeaders: false,
-  skip: (req) => req.method === 'OPTIONS',
+  skip: (req) => req.method === 'OPTIONS' || (req.path && req.path.endsWith('/stream')),
   message: {
     success: false,
     error: 'Too many requests. Please try again after 15 minutes.',

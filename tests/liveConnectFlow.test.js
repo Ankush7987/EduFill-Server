@@ -742,6 +742,23 @@ async function runTests() {
     assert.equal(stu2ListJson.requests[0].agentName, 'Agent Two');
     console.log('PASS | Active same-exam guard, Filled unlock, and immediate student agentName sync');
 
+    // 7. Server-verified /agent/me rejects unauthenticated/student and succeeds for valid agent
+    const unauthMe = await fetch(`${baseUrl}/agent/me`);
+    assert.equal(unauthMe.status, 401);
+    const studentMe = await fetch(`${baseUrl}/agent/me`, {
+      headers: { Authorization: 'Bearer student-token-1' },
+    });
+    assert.equal(studentMe.status, 403);
+    const validMe = await fetch(`${baseUrl}/agent/me`, {
+      headers: { Authorization: 'Bearer custom-agent_emp-doc-1' },
+    });
+    const validMeJson = await validMe.json();
+    assert.equal(validMe.status, 200);
+    assert.equal(validMeJson.agent.employeeId, 'emp-doc-1');
+    assert.equal(validMeJson.agent.pin, undefined);
+    assert.equal(validMeJson.agent.pinHash, undefined);
+    console.log('PASS | /agent/me enforces auth/role and restores agent session safely without leaking PIN');
+
     console.log('\nALL_LIVE_CONNECT_TESTS_PASSED');
   } finally {
     await new Promise((resolve) => server.close(resolve));

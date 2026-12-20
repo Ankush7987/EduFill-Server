@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const EventEmitter = require('node:events');
 const express = require('express');
 const admin = require('firebase-admin');
 const rateLimit = require('express-rate-limit');
@@ -10,6 +11,8 @@ const { findBookingRecord } = require('../services/bookingLookupService');
 const { encryptSensitiveText, decryptSensitiveText } = require('../utils/otpCrypto');
 
 const router = express.Router();
+const chatEvents = new EventEmitter();
+chatEvents.setMaxListeners(500);
 
 const STAGE_LABELS = {
   assigned: {
@@ -64,6 +67,22 @@ const chatWriteLimiter = rateLimit({
   legacyHeaders: false,
   message: { success: false, message: 'Too many messages sent. Please wait a few seconds.' },
 });
+
+const chatStreamLimiter = rateLimit({
+  windowMs: 60_000,
+  max: Number(process.env.FORM_CHAT_STREAM_LIMIT || 40),
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: 'Too many stream reconnects. Please pause briefly.' },
+});
+
+function emitChatUpdate(bookingId) {
+  if (!bookingId) return;
+  chatEvents.emit(`session-updated:${String(bookingId)}`, {
+    bookingId: String(bookingId),
+    updatedAt: Date.now(),
+  });
+}
 
 router.use(requireUserAuth);
 
@@ -299,6 +318,88 @@ async function getOrCreateSession(booking) {
   return session;
 }
 
+router.get('/:bookingId/stream', chatStreamLimiter, async (req, res) => {
+  try {
+    const authCtx = await resolveAndAuthorizeBooking(req, res);
+    if (!authCtx) return;
+
+    const { booking, actorRole } = authCtx;
+    const initialSession = await getOrCreateSession(booking);
+
+    req.setTimeout?.(0);
+    res.setTimeout?.(0);
+
+    res.status(200);
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const writeEvent = (eventName, payload) => {
+      if (res.writableEnded || res.destroyed) return;
+      res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    writeEvent('session', serializeSession(initialSession, booking, actorRole));
+
+    const channel = `session-updated:${booking.bookingId}`;
+    let closed = false;
+    let syncing = false;
+    let queuedSync = false;
+
+    const pushFreshSession = async () => {
+      if (closed) return;
+      if (syncing) {
+        queuedSync = true;
+        return;
+      }
+      syncing = true;
+      try {
+        const fresh = await FormChatSession.findOne({ bookingId: booking.bookingId });
+        if (!closed && fresh) {
+          writeEvent('session', serializeSession(fresh, booking, actorRole));
+        }
+      } catch {
+        // Ignore transient read errors on stream
+      } finally {
+        syncing = false;
+        if (queuedSync && !closed) {
+          queuedSync = false;
+          pushFreshSession();
+        }
+      }
+    };
+
+    chatEvents.on(channel, pushFreshSession);
+
+    const heartbeat = setInterval(() => {
+      if (!closed && !res.writableEnded && !res.destroyed) {
+        res.write(': ping\n\n');
+      }
+    }, 20_000);
+    heartbeat.unref?.();
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      clearInterval(heartbeat);
+      chatEvents.off(channel, pushFreshSession);
+      if (!res.writableEnded && !res.destroyed) {
+        res.end();
+      }
+    };
+
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+  } catch (err) {
+    if (!res.headersSent) {
+      return res.status(500).json({ success: false, message: 'Failed to open live chat stream.' });
+    }
+    return res.end();
+  }
+});
+
 router.get('/:bookingId', chatReadLimiter, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   try {
@@ -388,6 +489,8 @@ router.post('/:bookingId/message', chatWriteLimiter, async (req, res) => {
       req.app?.locals?.firestore || null
     ).catch(() => {});
 
+    emitChatUpdate(booking.bookingId);
+
     return res.status(201).json({
       success: true,
       session: serializeSession(updated, booking, actorRole),
@@ -452,6 +555,8 @@ router.post('/:bookingId/progress', chatWriteLimiter, async (req, res) => {
       req.app?.locals?.firestore || null
     ).catch(() => {});
 
+    emitChatUpdate(booking.bookingId);
+
     return res.status(200).json({
       success: true,
       session: serializeSession(updated, booking, actorRole),
@@ -494,6 +599,8 @@ router.post('/:bookingId/otp/:msgId/consume', chatWriteLimiter, async (req, res)
       { chatPulseBy: actorRole },
       req.app?.locals?.firestore || null
     ).catch(() => {});
+
+    emitChatUpdate(booking.bookingId);
 
     return res.status(200).json({
       success: true,

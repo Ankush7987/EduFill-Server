@@ -226,7 +226,43 @@ const formChatRoutes = require('../routes/formChatRoutes');
     assert.equal(stMsg.senderName, 'Aarav Sharma');
     console.log('PASS | 4. Raster screenshot validation + Distinct Student/Expert senderRole & senderName verified');
 
-    console.log('\nALL_4_FORM_CHAT_TESTS_PASSED');
+    // 6. Real-time SSE stream blocks unauthorized callers and pushes live updates instantly
+    const unauthStream = await fetch(`${baseUrl}/65f111111111111111111111/stream`);
+    assert.equal(unauthStream.status, 401);
+
+    const streamCtrl = new AbortController();
+    const sseRes = await fetch(`${baseUrl}/65f111111111111111111111/stream?as=agent`, {
+      headers: { Authorization: 'Bearer token-agent-1', Accept: 'text/event-stream' },
+      signal: streamCtrl.signal,
+    });
+    assert.equal(sseRes.status, 200);
+    const reader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+    const firstChunk = await reader.read();
+    const firstText = decoder.decode(firstChunk.value || new Uint8Array());
+    assert.ok(firstText.includes('event: session'));
+
+    const pushRes = await fetch(`${baseUrl}/65f111111111111111111111/message`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-student-a' },
+      body: JSON.stringify({ kind: 'text', text: 'Realtime SSE Ping!', viewAs: 'student' }),
+    });
+    assert.equal(pushRes.status, 201);
+
+    let sseBuffer = '';
+    for (let i = 0; i < 6; i += 1) {
+      const nextChunk = await Promise.race([
+        reader.read(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('SSE update timed out')), 2500)),
+      ]);
+      sseBuffer += decoder.decode(nextChunk.value || new Uint8Array(), { stream: true });
+      if (sseBuffer.includes('Realtime SSE Ping!')) break;
+    }
+    assert.ok(sseBuffer.includes('Realtime SSE Ping!'));
+    streamCtrl.abort();
+    console.log('PASS | 5. Real-time SSE chat stream authenticates & pushes messages instantly');
+
+    console.log('\nALL_5_FORM_CHAT_TESTS_PASSED');
   } finally {
     server.close();
   }

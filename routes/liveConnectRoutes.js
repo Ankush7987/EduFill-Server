@@ -871,7 +871,7 @@ router.post('/agent/login', agentLoginLimiter, async (req, res) => {
       ...(empEmail ? { email: empEmail } : {}),
     });
 
-    const { pin: _hiddenPin, ...safeEmpData } = empData;
+    const { pin: _hiddenPin, pinHash: _hiddenPinHash, ...safeEmpData } = empData;
 
     return ok(res, {
       customToken,
@@ -890,6 +890,120 @@ router.post('/agent/login', agentLoginLimiter, async (req, res) => {
   } catch (error) {
     console.error('Agent login error:', error.message);
     return fail(res, 500, 'Unable to sign in agent right now.', error);
+  }
+});
+
+// Server-verified session restore for Agent Terminal (prevents forged client sessions)
+router.get('/agent/me', firebaseAuth, requireAgent, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const claimedEmployeeId = sanitizeString(req.auth?.employeeId || req.auth?.employee_id || '', 120);
+    const uid = sanitizeString(req.auth?.uid || '', 160);
+    const email = sanitizeString(req.auth?.email || '', 160).toLowerCase();
+
+    let agentDoc = await LiveAgent.findOne({
+      $or: [
+        ...(claimedEmployeeId ? [{ employeeId: claimedEmployeeId }] : []),
+        ...(uid ? [{ firebaseUid: uid }] : []),
+        ...(email ? [{ email }] : []),
+      ],
+    });
+
+    const targetEmployeeId = claimedEmployeeId || sanitizeString(agentDoc?.employeeId || '', 120);
+    let empId = targetEmployeeId;
+    let empData = null;
+
+    if (admin.apps?.length) {
+      const db = admin.firestore();
+      if (empId) {
+        const snap = await db.collection('Employees').doc(empId).get().catch(() => null);
+        if (snap?.exists) {
+          empData = snap.data() || {};
+        }
+      } else if (email) {
+        const qSnap = await db.collection('Employees').where('email', '==', email).limit(1).get().catch(() => null);
+        if (qSnap && !qSnap.empty) {
+          empId = qSnap.docs[0].id;
+          empData = qSnap.docs[0].data() || {};
+        }
+      }
+    }
+
+    if (empData && empData.active === false) {
+      return fail(res, 403, 'This agent account has been deactivated.');
+    }
+
+    if (!empData && !agentDoc) {
+      if (!isAdmin(req.auth)) {
+        return fail(res, 403, 'Agent profile not found or access revoked.');
+      }
+    }
+
+    if (!agentDoc && empId && empData) {
+      const institute = sanitizeString(empData.institute || 'Online', 120) || 'Online';
+      const isOnlineRole =
+        empData.agentType === 'online' ||
+        empData.isOnlineAgent === true ||
+        institute.toLowerCase().includes('online');
+      agentDoc = await LiveAgent.findOneAndUpdate(
+        { employeeId: empId },
+        {
+          $set: {
+            employeeId: empId,
+            name: sanitizeString(empData.name || req.auth?.name || 'Agent', 120),
+            institute,
+            phone: sanitizeString(empData.phone || empData.mobile || '', 30),
+            email: sanitizeString(empData.email || email, 160).toLowerCase(),
+            firebaseUid: uid,
+            skills: Array.isArray(empData.skills) && empData.skills.length ? empData.skills : ['ALL'],
+            agentType: isOnlineRole ? 'online' : 'camp',
+            active: true,
+          },
+        },
+        { upsert: true, returnDocument: 'after' }
+      ).catch(() => null);
+    }
+
+    const resolvedInstitute = sanitizeString(empData?.institute || agentDoc?.institute || 'Online', 120) || 'Online';
+    const isOnlineRole =
+      empData?.agentType === 'online' ||
+      empData?.isOnlineAgent === true ||
+      agentDoc?.agentType === 'online' ||
+      resolvedInstitute.toLowerCase().includes('online');
+    const resolvedType = isOnlineRole ? 'online' : 'camp';
+
+    const activeForLogin = agentDoc?._id
+      ? await LiveRequest.find({
+          acceptedAgentId: agentDoc._id,
+          status: { $in: [STATUS.ACCEPTED, STATUS.IN_PROGRESS] },
+        }).limit(1)
+      : [];
+    const verifiedBusy = activeForLogin.length > 0;
+
+    const { pin: _hiddenPin, pinHash: _hiddenPinHash, ...safeEmpData } = empData || {};
+    const resolvedId = empId || agentDoc?.employeeId || String(agentDoc?._id || '');
+
+    return ok(res, {
+      agent: {
+        id: resolvedId,
+        employeeId: resolvedId,
+        name: agentDoc?.name || safeEmpData.name || req.auth?.name || 'Agent',
+        institute: resolvedInstitute,
+        phone: agentDoc?.phone || safeEmpData.phone || safeEmpData.mobile || '',
+        email: agentDoc?.email || safeEmpData.email || email,
+        skills: safeEmpData.skills || agentDoc?.skills || ['ALL'],
+        ...safeEmpData,
+        agentType: resolvedType,
+        isOnlineAgent: isOnlineRole,
+        isLiveOnline: Boolean(agentDoc?.isLiveOnline || safeEmpData.isLiveOnline),
+        isBusy: verifiedBusy,
+        busy: verifiedBusy,
+        currentLiveRequestId: verifiedBusy ? agentDoc?.currentLiveRequestId || null : null,
+      },
+    });
+  } catch (error) {
+    console.error('Agent session verify error:', error.message);
+    return fail(res, 500, 'Unable to verify agent session right now.', error);
   }
 });
 
