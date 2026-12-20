@@ -405,9 +405,12 @@ const isAllowedOrigin = (origin) => {
   if (!origin) return true;
   const o = normalizeOrigin(origin);
   if (allowedOrigins.includes(o)) return true;
-  if (/^http:\/\/(localhost|127\.0\.0\.1):\d+$/i.test(o)) return true;
   if (
-    process.env.ALLOW_VERCEL_PREVIEWS !== 'false' &&
+    (!IS_PROD || process.env.ALLOW_LOCALHOST_CORS === 'true') &&
+    /^http:\/\/(localhost|127\.0\.0\.1):\d+$/i.test(o)
+  ) return true;
+  if (
+    process.env.ALLOW_VERCEL_PREVIEWS === 'true' &&
     /^https:\/\/(aapki-website|edufill[a-z0-9-]*)(-[a-z0-9-]+)?\.vercel\.app$/i.test(o)
   ) return true;
   return false;

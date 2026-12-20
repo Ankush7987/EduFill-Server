@@ -21,6 +21,7 @@ const {
 } = require('../middleware/firebaseAuth');
 const { verifyAdminAccess } = require('../middleware/adminAuth');
 const { studentWriteLimiter } = require('../middleware/securityMiddleware');
+const { hashSecret, verifySecret } = require('../utils/passwordHash');
 const {
   routeRequestToNextAgent,
   acceptRequest,
@@ -694,6 +695,72 @@ router.patch(['/student/request/:id/cancel', '/student/live-requests/:id/cancel'
 // AGENT API
 // ===========================
 
+// Server-side Admin endpoint: create employee with scrypt-hashed PIN (never plaintext)
+router.post('/admin/employees', verifyAdminAccess, async (req, res) => {
+  try {
+    if (!admin.apps?.length) {
+      return fail(res, 503, 'Authentication service is unavailable.');
+    }
+
+    const name = sanitizeString(req.body?.name, 120);
+    const email = sanitizeString(req.body?.email || '', 160).toLowerCase();
+    const rawPin = sanitizeString(req.body?.pin, 30);
+    const institute = sanitizeString(req.body?.institute || 'Online', 120) || 'Online';
+    const role = sanitizeString(req.body?.role || 'Form Filling (NEET/JEE)', 120);
+
+    if (!name || rawPin.length < 4) {
+      return fail(res, 400, 'Employee name and an Access PIN of at least 4 characters are required.');
+    }
+
+    const db = admin.firestore();
+    const existingSnap = await db.collection('Employees').get();
+    const duplicate = existingSnap.docs.some((d) => {
+      const data = d.data() || {};
+      const existingName = String(data.name || '').trim().toLowerCase();
+      const existingEmail = String(data.email || '').trim().toLowerCase();
+      return (
+        existingName === name.toLowerCase() ||
+        (email && existingEmail && existingEmail === email)
+      );
+    });
+    if (duplicate) {
+      return fail(res, 409, 'An employee with this name or email already exists.');
+    }
+
+    const pinHash = await hashSecret(rawPin);
+    const docPayload = {
+      name,
+      ...(email ? { email } : {}),
+      pinHash,
+      institute,
+      role,
+      assignedCount: 0,
+      active: true,
+      leaves: [],
+      breakMinutesToday: 0,
+      createdAt: admin.firestore.FieldValue?.serverTimestamp
+        ? admin.firestore.FieldValue.serverTimestamp()
+        : new Date().toISOString(),
+    };
+
+    const ref = await db.collection('Employees').add(docPayload);
+    return ok(res, {
+      employee: {
+        id: ref.id,
+        name,
+        email: email || undefined,
+        institute,
+        role,
+        assignedCount: 0,
+        active: true,
+      },
+      message: 'Employee added with hashed PIN.',
+    });
+  } catch (error) {
+    return fail(res, 500, 'Failed to create employee.', error);
+  }
+});
+
 // Server-side Agent authentication: verifies Name/Email + PIN against Firestore Employees
 // and mints a Firebase Custom Token with { agent: true, staff: true, employeeId }.
 router.post('/agent/login', agentLoginLimiter, async (req, res) => {
@@ -709,22 +776,18 @@ router.post('/agent/login', agentLoginLimiter, async (req, res) => {
     }
 
     const db = admin.firestore();
-    const candidates = [cleanPin];
-    if (/^\d+$/.test(cleanPin)) candidates.push(Number(cleanPin));
+    const snap = await db.collection('Employees').get();
+    const normalizedInput = cleanName.toLowerCase();
 
     let matchedDoc = null;
-    for (const pinVal of candidates) {
-      const snap = await db.collection('Employees').where('pin', '==', pinVal).get();
-      for (const docSnap of snap.docs) {
-        const data = docSnap.data() || {};
-        const docName = String(data.name || '').trim().toLowerCase();
-        const docEmail = String(data.email || '').trim().toLowerCase();
-        if (docName === cleanName.toLowerCase() || (docEmail && docEmail === cleanName.toLowerCase())) {
-          matchedDoc = docSnap;
-          break;
-        }
+    for (const docSnap of snap.docs) {
+      const data = docSnap.data() || {};
+      const docName = String(data.name || '').trim().toLowerCase();
+      const docEmail = String(data.email || '').trim().toLowerCase();
+      if (docName === normalizedInput || (docEmail && docEmail === normalizedInput)) {
+        matchedDoc = docSnap;
+        break;
       }
-      if (matchedDoc) break;
     }
 
     if (!matchedDoc) {
@@ -734,6 +797,24 @@ router.post('/agent/login', agentLoginLimiter, async (req, res) => {
     const empData = matchedDoc.data() || {};
     if (empData.active === false) {
       return fail(res, 403, 'This agent account has been deactivated.');
+    }
+
+    const storedCredential = empData.pinHash || empData.pin;
+    const isPinValid = await verifySecret(cleanPin, storedCredential);
+    if (!isPinValid) {
+      return fail(res, 401, 'Invalid Agent Name or Access PIN.');
+    }
+
+    // Upgrade legacy plaintext PIN records transparently to scrypt hash on login
+    if (!empData.pinHash && empData.pin !== undefined) {
+      const upgradedHash = await hashSecret(cleanPin);
+      const deletePinVal = admin.firestore.FieldValue?.delete
+        ? admin.firestore.FieldValue.delete()
+        : null;
+      await db.collection('Employees').doc(matchedDoc.id).set(
+        { pinHash: upgradedHash, pin: deletePinVal },
+        { merge: true }
+      ).catch(() => {});
     }
 
     const firebaseUid = `agent_${matchedDoc.id}`;

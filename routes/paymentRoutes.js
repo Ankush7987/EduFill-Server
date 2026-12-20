@@ -17,6 +17,7 @@ const {
   buildAllExamPricingCatalog,
 } = require('../services/paymentPriceConfig');
 const {
+  getRazorpayMode,
   createOrder,
   createRefund,
   verifyPaymentSignature,
@@ -178,6 +179,7 @@ router.get('/pricing', async (req, res) => {
     const catalog = buildAllExamPricingCatalog({ exams, configDoc, liveExamFlags });
     return res.status(200).json({
       success: true,
+      mode: getRazorpayMode(),
       categories: EXAM_FEE_CATEGORIES,
       defaultFillupChargePaise: getEffectiveFillupChargePaise(configDoc),
       exams: catalog,
@@ -889,12 +891,13 @@ async function processWebhookEvent(req, res) {
     }
 
     const eventName = sanitizeText(payload?.event, 80);
-    if (!['payment.captured', 'payment.failed'].includes(eventName)) {
+    if (!['payment.captured', 'order.paid', 'payment.failed'].includes(eventName)) {
       return res.status(200).json({ success: true, ignored: true });
     }
 
     const entity = payload?.payload?.payment?.entity || {};
-    const orderId = sanitizeText(entity.order_id, 120);
+    const orderEntity = payload?.payload?.order?.entity || {};
+    const orderId = sanitizeText(entity.order_id || orderEntity.id, 120);
     const razorpayPaymentId = sanitizeText(entity.id, 120);
     const headerEventId = sanitizeText(req.headers['x-razorpay-event-id'], 120);
     const eventKey = headerEventId || (razorpayPaymentId ? `${eventName}:${razorpayPaymentId}` : '');
@@ -919,7 +922,18 @@ async function processWebhookEvent(req, res) {
     const now = new Date();
     const method = sanitizeText(entity.method, 60);
 
-    if (eventName === 'payment.captured') {
+    if (eventName === 'payment.captured' || eventName === 'order.paid') {
+      const entityAmountRaw = entity.amount ?? orderEntity.amount_paid ?? orderEntity.amount;
+      if (entityAmountRaw !== undefined && Number.isFinite(Number(entityAmountRaw))) {
+        if (Number(entityAmountRaw) < Number(payment.amount)) {
+          return res.status(400).json({ success: false, message: 'Webhook payment amount mismatch.' });
+        }
+      }
+      const entityCurrency = entity.currency || orderEntity.currency;
+      if (entityCurrency && String(entityCurrency).toUpperCase() !== String(payment.currency || 'INR').toUpperCase()) {
+        return res.status(400).json({ success: false, message: 'Webhook currency mismatch.' });
+      }
+
       // Idempotently mark paid (or attach webhook metadata if verify() already marked it paid)
       if (payment.status === 'paid' || payment.status === 'refunded') {
         if (eventKey) {
@@ -968,6 +982,21 @@ async function processWebhookEvent(req, res) {
 
       if (!updated) {
         return res.status(200).json({ success: true, duplicate: true });
+      }
+
+      if (updated.bookingCollection === 'Custom_Payment_Requests' && updated.bookingId) {
+        await CustomPaymentRequest.updateOne(
+          { requestId: updated.bookingId },
+          {
+            $set: {
+              status: 'paid',
+              paymentId: updated.paymentId,
+              razorpayOrderId: updated.razorpayOrderId || orderId,
+              razorpayPaymentId: updated.razorpayPaymentId || razorpayPaymentId,
+              paidAt: now,
+            },
+          }
+        ).catch(() => {});
       }
 
       await syncBookingPaymentState({

@@ -3,9 +3,17 @@
 const crypto = require('crypto');
 const Razorpay = require('razorpay');
 
+function getRazorpayMode() {
+  const keyId = String(process.env.RAZORPAY_KEY_ID || '').trim();
+  if (keyId.startsWith('rzp_live_')) return 'live';
+  if (keyId.startsWith('rzp_test_')) return 'test';
+  return 'unconfigured';
+}
+
 function getRazorpayCredentials() {
   const keyId = String(process.env.RAZORPAY_KEY_ID || '').trim();
   const keySecret = String(process.env.RAZORPAY_KEY_SECRET || '').trim();
+  const configuredMode = String(process.env.RAZORPAY_MODE || 'auto').trim().toLowerCase();
 
   if (!keyId || !keySecret) {
     const err = new Error('Razorpay payment gateway credentials are not configured on the server.');
@@ -13,14 +21,34 @@ function getRazorpayCredentials() {
     throw err;
   }
 
-  // Strictly enforce TEST MODE keys unless live mode is explicitly enabled in code review
-  if (!keyId.startsWith('rzp_test_')) {
-    const err = new Error('Only Razorpay TEST MODE keys (rzp_test_*) are permitted.');
+  const isLiveKey = keyId.startsWith('rzp_live_');
+  const isTestKey = keyId.startsWith('rzp_test_');
+
+  if (!isLiveKey && !isTestKey) {
+    const err = new Error('Invalid Razorpay Key ID format. Expected rzp_live_* or rzp_test_*.');
     err.status = 401;
     throw err;
   }
 
-  return { keyId, keySecret };
+  if (configuredMode === 'live' && !isLiveKey) {
+    const err = new Error('RAZORPAY_MODE=live requires a live Razorpay key (rzp_live_*).');
+    err.status = 401;
+    throw err;
+  }
+
+  if (configuredMode === 'test' && !isTestKey) {
+    const err = new Error('RAZORPAY_MODE=test requires a test Razorpay key (rzp_test_*).');
+    err.status = 401;
+    throw err;
+  }
+
+  if (isLiveKey && configuredMode === 'live' && !String(process.env.RAZORPAY_WEBHOOK_SECRET || '').trim()) {
+    const err = new Error('RAZORPAY_WEBHOOK_SECRET must be configured when RAZORPAY_MODE=live.');
+    err.status = 503;
+    throw err;
+  }
+
+  return { keyId, keySecret, mode: isLiveKey ? 'live' : 'test' };
 }
 
 function getRazorpayClient() {
@@ -140,6 +168,7 @@ function verifyWebhookSignature({ rawBody, signature }) {
 }
 
 module.exports = {
+  getRazorpayMode,
   getRazorpayCredentials,
   createOrder,
   createRefund,

@@ -4,8 +4,8 @@ jspm_packages/
 
 # Environment variables (Bohat zaroori security ke liye)
 .env
-.env.test
-.env.production
+.env.*
+!.env.example
 
 # Logs
 logs
@@ -24,9 +24,17 @@ yarn-error.log*
 dist/
 build/
 
+# Uploaded runtime files
+uploads/*
+!uploads/.gitkeep
+
 # OS specific files
 .DS_Store
 Thumbs.db
 
-*serviceAccountKey*.json
+*serviceAccount*.json
+*firebase-adminsdk*.json
 config/serviceAccountKey.json.json
+*.pem
+*.key
+*.jks
