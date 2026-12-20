@@ -91,14 +91,29 @@ async function resolveAndAuthorizeBooking(req, res) {
   const agentUser = isAgent(req.auth);
   const ownerUid = String(booking.ownerUid || booking.studentUid || '').trim();
   const isStudentOwner = Boolean(ownerUid && ownerUid === uid);
+  const requestedRole = String(req.body?.viewAs || req.query?.as || '').trim().toLowerCase();
 
   let actorRole = null;
-  if (adminUser) {
-    actorRole = 'admin';
+  if (requestedRole === 'student' && (isStudentOwner || adminUser)) {
+    actorRole = 'student';
+  } else if (requestedRole === 'agent' && (adminUser || agentUser)) {
+    const empId = String(req.auth.employeeId || '').trim();
+    const assignedId = String(booking.assignedAgentId || '').trim();
+    if (!adminUser && assignedId && empId && assignedId !== empId && !isStudentOwner) {
+      res.status(403).json({
+        success: false,
+        message: 'Access denied: this form session is assigned to another expert.',
+      });
+      return null;
+    }
+    actorRole = 'agent';
+  } else if (isStudentOwner && !agentUser && !adminUser) {
+    actorRole = 'student';
+  } else if (adminUser) {
+    actorRole = 'agent';
   } else if (agentUser) {
     const empId = String(req.auth.employeeId || '').trim();
     const assignedId = String(booking.assignedAgentId || '').trim();
-    // Strictly block agent if request is assigned to another employeeId
     if (assignedId && empId && assignedId !== empId && !isStudentOwner) {
       res.status(403).json({
         success: false,
@@ -162,10 +177,20 @@ function serializeSession(sessionDoc, booking, actorRole) {
 
   const staleOtpIds = [];
   const messages = (Array.isArray(plain.messages) ? plain.messages : []).map((msg) => {
+    const normalizedRole = msg.senderRole === 'admin' ? 'agent' : msg.senderRole;
+    const resolvedSenderName =
+      normalizedRole === 'student'
+        ? (msg.senderName && msg.senderName !== booking.assignedAgentName
+            ? msg.senderName
+            : booking.studentName || 'Student')
+        : normalizedRole === 'agent'
+          ? msg.senderName || booking.assignedAgentName || 'Edufills Expert'
+          : msg.senderName || 'Edufills Secure Desk';
+
     const base = {
       msgId: msg.msgId,
-      senderRole: msg.senderRole,
-      senderName: msg.senderName || (msg.senderRole === 'agent' ? 'Expert' : 'Student'),
+      senderRole: normalizedRole,
+      senderName: resolvedSenderName,
       kind: msg.kind || 'text',
       text: msg.text || '',
       imageDataUrl: msg.imageDataUrl || '',
@@ -300,10 +325,11 @@ router.post('/:bookingId/message', chatWriteLimiter, async (req, res) => {
 
     const session = await getOrCreateSession(booking);
     const kind = ['text', 'otp', 'image'].includes(req.body?.kind) ? req.body.kind : 'text';
+    const explicitSender = sanitizeText(req.body?.senderName, 80);
     const senderName =
       actorRole === 'student'
-        ? booking.studentName || sanitizeText(req.auth?.name || req.body?.senderName, 80) || 'Student'
-        : booking.assignedAgentName || sanitizeText(req.auth?.name || req.body?.senderName, 80) || 'Edufills Expert';
+        ? explicitSender || booking.studentName || sanitizeText(req.auth?.name, 80) || 'Student'
+        : explicitSender || booking.assignedAgentName || sanitizeText(req.auth?.name, 80) || 'Edufills Expert';
 
     const now = new Date();
     const newMsg = {

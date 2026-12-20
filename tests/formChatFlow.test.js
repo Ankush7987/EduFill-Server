@@ -204,7 +204,27 @@ const formChatRoutes = require('../routes/formChatRoutes');
       }),
     });
     assert.equal(goodImgRes.status, 201);
-    console.log('PASS | 4. Raster screenshot validation (PNG ok, SVG blocked) verified');
+    const agTextRes = await fetch(`${baseUrl}/65f111111111111111111111/message`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-agent-1' },
+      body: JSON.stringify({ kind: 'text', text: 'Hello Aarav', viewAs: 'agent', senderName: 'Riya Expert' }),
+    });
+    assert.equal(agTextRes.status, 201);
+    const agTextJson = await agTextRes.json();
+    const stuTextRes = await fetch(`${baseUrl}/65f111111111111111111111/message`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-student-a' },
+      body: JSON.stringify({ kind: 'text', text: 'Hi Mam', viewAs: 'student', senderName: 'Aarav Sharma' }),
+    });
+    assert.equal(stuTextRes.status, 201);
+    const stuTextJson = await stuTextRes.json();
+    const agMsg = stuTextJson.session.messages.find((m) => m.text === 'Hello Aarav');
+    const stMsg = stuTextJson.session.messages.find((m) => m.text === 'Hi Mam');
+    assert.equal(agMsg.senderRole, 'agent');
+    assert.equal(agMsg.senderName, 'Riya Expert');
+    assert.equal(stMsg.senderRole, 'student');
+    assert.equal(stMsg.senderName, 'Aarav Sharma');
+    console.log('PASS | 4. Raster screenshot validation + Distinct Student/Expert senderRole & senderName verified');
 
     console.log('\nALL_4_FORM_CHAT_TESTS_PASSED');
   } finally {

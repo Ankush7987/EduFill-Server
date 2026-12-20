@@ -151,6 +151,7 @@ function normalizeBookingMeta(record = {}, collectionName, docId) {
     bookingCollection: collectionName,
     bookingSystem: systemType,
     ownerUid: extractOwnerUid(record),
+    studentName: String(record.fullName || record.name || record.studentName || '').trim(),
     status: String(record.status || '').trim(),
     exam: String(record.exam || record.examName || record.formType || record.serviceType || '').trim(),
     examId: String(record.examId || '').trim(),
