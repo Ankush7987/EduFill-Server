@@ -9,6 +9,18 @@ const userActivityDaySchema = new mongoose.Schema(
     firstSeenAt: { type: Date, default: Date.now },
     lastSeenAt: { type: Date, default: Date.now },
     platform: { type: String, default: 'unknown', trim: true, maxlength: 40 },
+    lastAction: { type: String, default: '', trim: true, maxlength: 100 },
+    actionsCount: { type: Number, default: 0 },
+    recentActions: {
+      type: [
+        {
+          action: { type: String, trim: true, maxlength: 100 },
+          platform: { type: String, trim: true, maxlength: 40 },
+          at: { type: Date, default: Date.now },
+        },
+      ],
+      default: [],
+    },
   },
   { timestamps: true }
 );

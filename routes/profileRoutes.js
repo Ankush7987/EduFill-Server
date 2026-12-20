@@ -3,10 +3,12 @@
 const express = require('express');
 const admin = require('firebase-admin');
 const LiveRequest = require('../models/LiveRequest');
+const Payment = require('../models/Payment');
 const SavedExam = require('../models/SavedExam');
 const SavedResult = require('../models/SavedResult');
 const UserActivityDay = require('../models/UserActivityDay');
 const { requireUserAuth } = require('../middleware/firebaseAuth');
+const { verifyAdminAccess } = require('../middleware/adminAuth');
 
 const router = express.Router();
 
@@ -163,6 +165,489 @@ function serializeFormItem(form = {}) {
   };
 }
 
+function toIsoTimestamp(val) {
+  if (!val) return null;
+  if (typeof val === 'string') {
+    const parsed = Date.parse(val);
+    return Number.isNaN(parsed) ? null : new Date(parsed).toISOString();
+  }
+  if (typeof val === 'number') {
+    return new Date(val).toISOString();
+  }
+  if (typeof val.toDate === 'function') {
+    return val.toDate().toISOString();
+  }
+  if (typeof val._seconds === 'number') {
+    return new Date(val._seconds * 1000).toISOString();
+  }
+  if (val instanceof Date && !Number.isNaN(val.getTime())) {
+    return val.toISOString();
+  }
+  return null;
+}
+
+function formatEducationLabel(data = {}) {
+  if (typeof data.qualification === 'string' && data.qualification.trim()) {
+    return data.qualification.trim();
+  }
+  const edu = data.education;
+  if (edu && typeof edu === 'object') {
+    const parts = [edu.qualification, edu.stream, edu.targetExam, edu.board, edu.institute, edu.year]
+      .map((v) => (typeof v === 'string' ? v.trim() : ''))
+      .filter(Boolean);
+    if (parts.length > 0) return parts.join(' • ');
+  }
+  return '';
+}
+
+function resolveUserPlatform({ userDoc = {}, mobileDoc = {}, activityPlatforms = [] } = {}) {
+  const tokens = new Set();
+  const addPlatformToken = (raw) => {
+    const clean = String(raw || '').trim().toLowerCase();
+    if (!clean || clean === 'unknown') return;
+    if (clean === 'android' || clean === 'ios' || clean === 'app' || clean === 'mobile') {
+      tokens.add(clean === 'ios' ? 'ios' : clean === 'android' ? 'android' : 'app');
+    } else if (clean === 'web') {
+      tokens.add('web');
+    }
+  };
+
+  addPlatformToken(userDoc.platform);
+  addPlatformToken(mobileDoc.platform);
+  activityPlatforms.forEach(addPlatformToken);
+
+  if (Object.keys(mobileDoc).length > 0 && !tokens.has('android') && !tokens.has('ios')) {
+    tokens.add('app');
+  }
+  if (Object.keys(userDoc).length > 0 && !tokens.has('web') && userDoc.signupMethod) {
+    if (!mobileDoc || Object.keys(mobileDoc).length === 0) tokens.add('web');
+  }
+
+  const hasApp = tokens.has('android') || tokens.has('ios') || tokens.has('app');
+  const hasWeb = tokens.has('web');
+  const sourceType = hasApp && hasWeb ? 'both' : hasApp ? 'app' : hasWeb ? 'web' : 'unknown';
+
+  return {
+    sourceType,
+    devices: Array.from(tokens),
+  };
+}
+
+async function mirrorActivityToFirestore(uid, patch = {}) {
+  if (!uid || !admin.apps?.length || process.env.NODE_ENV === 'test') return;
+  try {
+    const db = admin.firestore();
+    const safePatch = {
+      uid: String(uid),
+      ...patch,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    };
+    const usersRef = db.collection('Users').doc(String(uid));
+    const lowerRef = db.collection('users').doc(String(uid));
+    const [usersSnap, lowerSnap] = await Promise.all([
+      usersRef.get().catch(() => null),
+      lowerRef.get().catch(() => null),
+    ]);
+
+    const writes = [];
+    // If mobile user only exists in lowercase `users`, copy basic profile + stats into `Users`
+    if (usersSnap?.exists) {
+      writes.push(usersRef.set(safePatch, { merge: true }));
+    } else if (lowerSnap?.exists) {
+      const lowerData = lowerSnap.data() || {};
+      const resolvedName =
+        lowerData.fullName ||
+        lowerData.name ||
+        [lowerData.firstName, lowerData.lastName].filter(Boolean).join(' ').trim();
+      writes.push(
+        usersRef.set(
+          {
+            ...(resolvedName ? { fullName: resolvedName, name: resolvedName } : {}),
+            ...(lowerData.email ? { email: lowerData.email } : {}),
+            ...(lowerData.phone ? { phone: lowerData.phone } : {}),
+            ...(formatEducationLabel(lowerData)
+              ? { qualification: formatEducationLabel(lowerData) }
+              : {}),
+            ...(lowerData.authProvider ? { signupMethod: lowerData.authProvider } : {}),
+            role: lowerData.role || 'student',
+            ...safePatch,
+          },
+          { merge: true }
+        )
+      );
+    }
+
+    if (lowerSnap?.exists) {
+      writes.push(lowerRef.set(safePatch, { merge: true }));
+    }
+
+    if (writes.length > 0) {
+      await Promise.allSettled(writes);
+    }
+  } catch {
+    // Non-blocking activity sync
+  }
+}
+
+router.get('/admin/users', verifyAdminAccess, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const db = admin.apps?.length ? admin.firestore() : null;
+
+    // 1. Collect all Firebase Auth users (up to 5000 cleanly)
+    const authUsersMap = new Map();
+    if (admin.apps?.length) {
+      let nextPageToken;
+      let pages = 0;
+      do {
+        const listRes = await admin.auth().listUsers(1000, nextPageToken).catch(() => null);
+        if (!listRes) break;
+        for (const u of listRes.users || []) {
+          authUsersMap.set(u.uid, u);
+        }
+        nextPageToken = listRes.pageToken;
+        pages += 1;
+      } while (nextPageToken && pages < 5);
+    }
+
+    // 2. Collect Firestore Users (web), users (mobile), and MongoDB stats concurrently
+    const [
+      usersSnap,
+      mobileUsersSnap,
+      activityRows,
+      formsRows,
+      savedExamRows,
+      savedResultRows,
+      paymentRows,
+    ] = await Promise.all([
+      db ? db.collection('Users').get().catch(() => ({ docs: [] })) : Promise.resolve({ docs: [] }),
+      db ? db.collection('users').get().catch(() => ({ docs: [] })) : Promise.resolve({ docs: [] }),
+      UserActivityDay.aggregate([
+        {
+          $group: {
+            _id: '$userId',
+            dateKeys: { $push: '$dateKey' },
+            platforms: { $addToSet: '$platform' },
+            lastSeenAt: { $max: '$lastSeenAt' },
+            totalActions: { $sum: { $ifNull: ['$actionsCount', 1] } },
+          },
+        },
+      ]).catch(() => []),
+      LiveRequest.aggregate([
+        {
+          $group: {
+            _id: { $ifNull: ['$firebaseUserId', '$userId'] },
+            count: { $sum: 1 },
+            lastFormAt: { $max: '$createdAt' },
+          },
+        },
+      ]).catch(() => []),
+      SavedExam.aggregate([
+        { $group: { _id: '$userId', count: { $sum: 1 } } },
+      ]).catch(() => []),
+      SavedResult.aggregate([
+        { $group: { _id: '$userId', count: { $sum: 1 } } },
+      ]).catch(() => []),
+      Payment.aggregate([
+        { $match: { status: 'paid' } },
+        {
+          $group: {
+            _id: { $ifNull: ['$studentUid', '$userId'] },
+            count: { $sum: 1 },
+            totalPaise: { $sum: '$amount' },
+          },
+        },
+      ]).catch(() => []),
+    ]);
+
+    const webDocsMap = new Map();
+    for (const d of usersSnap.docs || []) {
+      webDocsMap.set(d.id, d.data() || {});
+    }
+    const mobileDocsMap = new Map();
+    for (const d of mobileUsersSnap.docs || []) {
+      mobileDocsMap.set(d.id, d.data() || {});
+    }
+
+    const activityMap = new Map();
+    for (const row of activityRows || []) {
+      if (row?._id) activityMap.set(String(row._id), row);
+    }
+    const formsMap = new Map();
+    for (const row of formsRows || []) {
+      if (row?._id) formsMap.set(String(row._id), row);
+    }
+    const savedExamsMap = new Map();
+    for (const row of savedExamRows || []) {
+      if (row?._id) savedExamsMap.set(String(row._id), Number(row.count || 0));
+    }
+    const savedResultsMap = new Map();
+    for (const row of savedResultRows || []) {
+      if (row?._id) savedResultsMap.set(String(row._id), Number(row.count || 0));
+    }
+    const paymentsMap = new Map();
+    for (const row of paymentRows || []) {
+      if (row?._id) paymentsMap.set(String(row._id), row);
+    }
+
+    // Also pull latest lastAction per user cleanly from recent days
+    const recentActionsDocs = await UserActivityDay.find({ lastAction: { $ne: '' } })
+      .sort({ lastSeenAt: -1 })
+      .select('userId lastAction lastSeenAt platform')
+      .limit(2000)
+      .lean()
+      .catch(() => []);
+    const lastActionMap = new Map();
+    for (const docItem of recentActionsDocs || []) {
+      const k = String(docItem.userId || '');
+      if (k && !lastActionMap.has(k)) {
+        lastActionMap.set(k, docItem.lastAction);
+      }
+    }
+
+    const allUids = new Set([
+      ...authUsersMap.keys(),
+      ...webDocsMap.keys(),
+      ...mobileDocsMap.keys(),
+    ]);
+
+    const mergedUsers = [];
+    for (const uid of allUids) {
+      const authUser = authUsersMap.get(uid) || null;
+      const webDoc = webDocsMap.get(uid) || {};
+      const mobileDoc = mobileDocsMap.get(uid) || {};
+      const act = activityMap.get(uid) || null;
+      const formStats = formsMap.get(uid) || null;
+      const payStats = paymentsMap.get(uid) || null;
+
+      const joinedMobileName = [mobileDoc.firstName, mobileDoc.lastName]
+        .map((v) => (typeof v === 'string' ? v.trim() : ''))
+        .filter(Boolean)
+        .join(' ')
+        .trim();
+
+      const fullName =
+        (typeof webDoc.fullName === 'string' && webDoc.fullName.trim()) ||
+        (typeof mobileDoc.fullName === 'string' && mobileDoc.fullName.trim()) ||
+        (typeof webDoc.name === 'string' && webDoc.name.trim()) ||
+        (typeof mobileDoc.name === 'string' && mobileDoc.name.trim()) ||
+        joinedMobileName ||
+        (typeof authUser?.displayName === 'string' && authUser.displayName.trim()) ||
+        'No Name';
+
+      const email =
+        String(webDoc.email || mobileDoc.email || authUser?.email || '')
+          .trim()
+          .toLowerCase();
+
+      const rawPhone =
+        webDoc.phone ||
+        mobileDoc.phone ||
+        authUser?.phoneNumber ||
+        '';
+      const digitsPhone = String(rawPhone || '').replace(/\D/g, '').slice(-10);
+      const phone = digitsPhone.length === 10 ? digitsPhone : String(rawPhone || '').trim();
+
+      const qualification =
+        formatEducationLabel(webDoc) ||
+        formatEducationLabel(mobileDoc) ||
+        '';
+
+      const providerIds = Array.isArray(authUser?.providerData)
+        ? authUser.providerData.map((p) => p?.providerId).filter(Boolean)
+        : [];
+      const signupMethod =
+        webDoc.signupMethod ||
+        mobileDoc.authProvider ||
+        mobileDoc.signupMethod ||
+        (providerIds.includes('google.com') ? 'google' : providerIds.includes('password') ? 'email' : '');
+
+      const role = webDoc.role || mobileDoc.role || (authUser?.customClaims?.admin ? 'admin' : 'student');
+
+      const mergedDocuments = {
+        ...(mobileDoc.documents && typeof mobileDoc.documents === 'object' ? mobileDoc.documents : {}),
+        ...(webDoc.documents && typeof webDoc.documents === 'object' ? webDoc.documents : {}),
+      };
+
+      const { sourceType, devices } = resolveUserPlatform({
+        userDoc: webDoc,
+        mobileDoc,
+        activityPlatforms: act?.platforms || [],
+      });
+
+      const dateKeys = Array.isArray(act?.dateKeys) ? act.dateKeys : [];
+      const { currentStreak, longestStreak } = computeStreaks(dateKeys);
+
+      const daysActive = Math.max(
+        dateKeys.length,
+        Number(webDoc.daysActive || 0),
+        Number(mobileDoc.daysActive || 0)
+      );
+      const effectiveStreak = Math.max(
+        currentStreak,
+        Number(webDoc.currentStreak || 0),
+        Number(mobileDoc.currentStreak || 0)
+      );
+      const formsFilledCount = Math.max(
+        Number(formStats?.count || 0),
+        Number(webDoc.formsFilledCount || 0),
+        Number(mobileDoc.formsFilledCount || 0)
+      );
+      const savedExamsCount = Math.max(
+        savedExamsMap.get(uid) || 0,
+        Number(webDoc.savedExamsCount || 0),
+        Number(mobileDoc.savedExamsCount || 0)
+      );
+      const savedResultsCount = Math.max(
+        savedResultsMap.get(uid) || 0,
+        Number(webDoc.savedResultsCount || 0),
+        Number(mobileDoc.savedResultsCount || 0)
+      );
+
+      const createdAt =
+        toIsoTimestamp(webDoc.createdAt) ||
+        toIsoTimestamp(mobileDoc.createdAt) ||
+        toIsoTimestamp(authUser?.metadata?.creationTime) ||
+        null;
+
+      const activityCandidates = [
+        toIsoTimestamp(act?.lastSeenAt),
+        toIsoTimestamp(webDoc.lastActiveAt),
+        toIsoTimestamp(mobileDoc.lastActiveAt),
+        toIsoTimestamp(formStats?.lastFormAt),
+        toIsoTimestamp(authUser?.metadata?.lastSignInTime),
+        toIsoTimestamp(webDoc.updatedAt),
+        toIsoTimestamp(mobileDoc.updatedAt),
+        createdAt,
+      ].filter(Boolean);
+
+      const lastActiveAt = activityCandidates.length
+        ? activityCandidates.sort((a, b) => Date.parse(b) - Date.parse(a))[0]
+        : null;
+
+      mergedUsers.push({
+        id: uid,
+        uid,
+        fullName,
+        phone,
+        email,
+        emailVerified: Boolean(
+          authUser?.emailVerified ?? webDoc.emailVerified ?? mobileDoc.emailVerified ?? false
+        ),
+        qualification,
+        education: mobileDoc.education || webDoc.education || null,
+        signupMethod: signupMethod || 'email',
+        role,
+        sourceType, // 'app' | 'web' | 'both' | 'unknown'
+        devices,
+        isProfileComplete: Boolean(
+          phone && fullName !== 'No Name' && (mobileDoc.isProfileComplete !== false)
+        ),
+        documents: mergedDocuments,
+        avatarUri:
+          typeof mobileDoc.avatarUri === 'string' && mobileDoc.avatarUri
+            ? mobileDoc.avatarUri
+            : typeof webDoc.avatarUri === 'string'
+              ? webDoc.avatarUri
+              : null,
+        daysActive,
+        currentStreak: effectiveStreak,
+        longestStreak,
+        formsFilledCount,
+        savedExamsCount,
+        savedResultsCount,
+        paidPaymentsCount: Number(payStats?.count || 0),
+        totalPaidPaise: Number(payStats?.totalPaise || 0),
+        totalActions: Number(act?.totalActions || 0),
+        lastAction: lastActionMap.get(uid) || webDoc.lastAction || mobileDoc.lastAction || '',
+        lastActiveAt,
+        createdAt,
+      });
+    }
+
+    mergedUsers.sort((a, b) => {
+      const tA = Date.parse(a.lastActiveAt || a.createdAt || 0) || 0;
+      const tB = Date.parse(b.lastActiveAt || b.createdAt || 0) || 0;
+      return tB - tA;
+    });
+
+    return res.status(200).json({
+      success: true,
+      total: mergedUsers.length,
+      users: mergedUsers,
+    });
+  } catch (error) {
+    console.error('Admin fetch users failed:', error?.message || error);
+    return res.status(500).json({ success: false, message: 'Failed to load unified users list.' });
+  }
+});
+
+router.patch('/admin/users/:uid/role', verifyAdminAccess, async (req, res) => {
+  try {
+    const uid = String(req.params.uid || '').trim();
+    const role = String(req.body?.role || '').trim().toLowerCase();
+    if (!uid || !['admin', 'student'].includes(role)) {
+      return res.status(400).json({ success: false, message: 'Valid user ID and role (admin|student) required.' });
+    }
+    if (!admin.apps?.length) {
+      return res.status(503).json({ success: false, message: 'Firebase Admin unavailable.' });
+    }
+
+    const db = admin.firestore();
+    const [usersSnap, lowerSnap] = await Promise.all([
+      db.collection('Users').doc(uid).get().catch(() => null),
+      db.collection('users').doc(uid).get().catch(() => null),
+    ]);
+
+    const writes = [];
+    if (usersSnap?.exists) {
+      writes.push(db.collection('Users').doc(uid).set({ role }, { merge: true }));
+    }
+    if (lowerSnap?.exists) {
+      writes.push(db.collection('users').doc(uid).set({ role }, { merge: true }));
+    }
+    if (writes.length === 0) {
+      writes.push(db.collection('Users').doc(uid).set({ uid, role }, { merge: true }));
+    }
+
+    await Promise.all([
+      ...writes,
+      admin.auth().setCustomUserClaims(uid, { admin: role === 'admin' }).catch(() => {}),
+    ]);
+
+    return res.status(200).json({ success: true, uid, role });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: 'Failed to update user role.' });
+  }
+});
+
+router.delete('/admin/users/:uid', verifyAdminAccess, async (req, res) => {
+  try {
+    const uid = String(req.params.uid || '').trim();
+    if (!uid) {
+      return res.status(400).json({ success: false, message: 'User ID is required.' });
+    }
+    if (req.adminUser?.uid && req.adminUser.uid === uid) {
+      return res.status(400).json({ success: false, message: 'You cannot delete your own active admin account.' });
+    }
+    if (!admin.apps?.length) {
+      return res.status(503).json({ success: false, message: 'Firebase Admin unavailable.' });
+    }
+
+    const db = admin.firestore();
+    await Promise.allSettled([
+      db.collection('Users').doc(uid).delete(),
+      db.collection('users').doc(uid).delete(),
+      db.collection('push_tokens').doc(uid).delete(),
+      admin.auth().deleteUser(uid),
+    ]);
+
+    return res.status(200).json({ success: true, uid, message: 'User removed across Web, App, and Auth.' });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: 'Failed to delete user account.' });
+  }
+});
+
 router.use(requireUserAuth);
 
 router.get('/stats', async (req, res) => {
@@ -199,8 +684,7 @@ router.get('/stats', async (req, res) => {
       }
     }
 
-    return res.status(200).json({
-      success: true,
+    const statsPayload = {
       formsFilledCount,
       savedExamsCount,
       savedResultsCount,
@@ -208,6 +692,13 @@ router.get('/stats', async (req, res) => {
       daysActive: dateKeys.length,
       currentStreak,
       longestStreak,
+    };
+
+    mirrorActivityToFirestore(userId, statsPayload).catch(() => {});
+
+    return res.status(200).json({
+      success: true,
+      ...statsPayload,
       memberSince,
       lastSyncedAt: new Date().toISOString(),
       recentActiveDates: dateKeys.slice(-30),
@@ -416,19 +907,51 @@ router.post('/activity/ping', async (req, res) => {
     const userId = String(req.user.uid);
     const dateKey = getIstDateKey(new Date());
     const now = new Date();
-    const platform = String(req.body?.platform || 'app').slice(0, 40);
+    const platform = String(req.body?.platform || 'app')
+      .replace(/[\u0000-\u001F\u007F]/g, '')
+      .trim()
+      .toLowerCase()
+      .slice(0, 40) || 'app';
+    const action = String(req.body?.action || 'session_active')
+      .replace(/[\u0000-\u001F\u007F]/g, '')
+      .trim()
+      .slice(0, 100);
 
     await UserActivityDay.findOneAndUpdate(
       { userId, dateKey },
       {
         $setOnInsert: { userId, dateKey, firstSeenAt: now },
-        $set: { lastSeenAt: now, platform },
+        $set: {
+          lastSeenAt: now,
+          platform,
+          ...(action ? { lastAction: action } : {}),
+        },
+        $inc: { actionsCount: 1 },
+        ...(action
+          ? {
+              $push: {
+                recentActions: {
+                  $each: [{ action, platform, at: now }],
+                  $slice: -10,
+                },
+              },
+            }
+          : {}),
       },
       { upsert: true, returnDocument: 'after' }
     );
 
     const days = await UserActivityDay.find({ userId }).select('dateKey').lean();
     const { currentStreak, longestStreak } = computeStreaks(days.map((d) => d.dateKey));
+
+    mirrorActivityToFirestore(userId, {
+      daysActive: days.length,
+      currentStreak,
+      longestStreak,
+      platform,
+      lastActiveAt: now.toISOString(),
+      ...(action ? { lastAction: action } : {}),
+    }).catch(() => {});
 
     return res.status(200).json({
       success: true,

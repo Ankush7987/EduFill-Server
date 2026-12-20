@@ -576,6 +576,7 @@ app.use('/api/exams',         lazyRoute('./routes/examRoutes'));
 app.use('/api/results',       (req, res, next) => require('./routes/resultRoutes').publicRouter(req, res, next));
 app.use('/api/admin/results', (req, res, next) => require('./routes/resultRoutes').adminRouter(req, res, next));
 app.use('/api/profile',       lazyRoute('./routes/profileRoutes'));
+app.use('/api/auth',          lazyRoute('./routes/authCheckRoutes'));
 app.use('/api/live',          lazyRoute('./routes/liveConnectRoutes'));
 app.use('/api/notifications', lazyRoute('./routes/notificationRoutes'));
 app.use('/api/remove-bg',     lazyRoute('./routes/bgRemoveRoutes'));

@@ -1,6 +1,7 @@
 'use strict';
 
 const admin = require('firebase-admin');
+const { isDisposableEmailSync } = require('../utils/emailValidator');
 
 const splitList = (value) => new Set(
   String(value || '')
@@ -136,6 +137,13 @@ async function firebaseAuth(req, res, next) {
         success: false,
         code: 'EMAIL_NOT_VERIFIED',
         message: 'Please verify your email address before continuing.',
+      });
+    }
+    if (decoded.email && isDisposableEmailSync(decoded.email)) {
+      return res.status(403).json({
+        success: false,
+        code: 'DISPOSABLE_EMAIL_BLOCKED',
+        message: 'Temporary or disposable email addresses are not allowed. Please sign up with a real email address.',
       });
     }
     await hydrateFirestoreRoles(decoded);
