@@ -8,6 +8,13 @@ function extractEmailAddress(fromHeader = '') {
   return (match ? match[1] : String(fromHeader || '')).trim();
 }
 
+function cleanEnvValue(raw = '') {
+  return String(raw || '')
+    .trim()
+    .replace(/^['"]+|['"]+$/g, '')
+    .trim();
+}
+
 function formatErrorDetail(err) {
   if (!err) return 'Unknown mail error';
   if (err.message && String(err.message).trim()) return String(err.message).trim();
@@ -237,7 +244,7 @@ async function sendViaSmtp({ to, subject, text, html, from }) {
 }
 
 async function sendViaResend({ to, subject, text, html, from }) {
-  const apiKey = String(process.env.RESEND_API_KEY || '').trim();
+  const apiKey = cleanEnvValue(process.env.RESEND_API_KEY);
   const res = await fetch('https://api.resend.com/emails', {
     method: 'POST',
     headers: {
@@ -260,12 +267,23 @@ async function sendViaResend({ to, subject, text, html, from }) {
 }
 
 async function sendViaBrevo({ to, subject, text, html, from }) {
-  const apiKey = String(process.env.BREVO_API_KEY || '').trim();
-  const senderEmail = extractEmailAddress(from || process.env.SMTP_USER || 'no-reply@edufills.com');
+  const apiKey = cleanEnvValue(process.env.BREVO_API_KEY);
+  if (apiKey.startsWith('xsmtpsib-')) {
+    throw new Error(
+      "Aapne Brevo SMTP Key ('xsmtpsib-...') daali hai. Brevo Dashboard -> SMTP & API -> 'API Keys' tab me jakar 'xkeysib-...' wali API Key generate karke Render ke BREVO_API_KEY me set karein."
+    );
+  }
+  const senderEmail = extractEmailAddress(
+    cleanEnvValue(process.env.BREVO_SENDER_EMAIL) ||
+      from ||
+      cleanEnvValue(process.env.SMTP_USER) ||
+      'no-reply@edufills.com'
+  );
   const res = await fetch('https://api.brevo.com/v3/smtp/email', {
     method: 'POST',
     headers: {
       'api-key': apiKey,
+      Accept: 'application/json',
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({
@@ -278,7 +296,13 @@ async function sendViaBrevo({ to, subject, text, html, from }) {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data?.message || `Brevo email failed (${res.status})`);
+    const msg = String(data?.message || '');
+    if (res.status === 401 || /key not found|unauthorized/i.test(msg)) {
+      throw new Error(
+        `Brevo error: ${msg || 'Key not found'} — Render ke BREVO_API_KEY me Brevo Dashboard -> SMTP & API -> 'API Keys' tab se 'xkeysib-...' key (bina quotes/spaces ke) paste karein.`
+      );
+    }
+    throw new Error(msg || `Brevo email failed (${res.status})`);
   }
   return data;
 }
