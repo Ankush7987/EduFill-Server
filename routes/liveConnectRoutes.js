@@ -740,8 +740,18 @@ router.get('/slots/my', firebaseStudentAuth, async (req, res) => {
           category: data.category || 'General',
           institute: data.institute || '',
           tokenNumber: data.tokenNumber || '',
-          assignedTo: data.assignedTo || '',
-          assignedAgentId: data.assignedAgentId || '',
+          assignedTo:
+            String(data.assignedTo || data.assignedAgentName || data.acceptedAgentName || '').trim().toLowerCase() ===
+            'unassigned'
+              ? ''
+              : String(data.assignedTo || data.assignedAgentName || data.acceptedAgentName || '').trim(),
+          assignedAgentName:
+            String(data.assignedAgentName || data.acceptedAgentName || data.assignedTo || '').trim().toLowerCase() ===
+            'unassigned'
+              ? ''
+              : String(data.assignedAgentName || data.acceptedAgentName || data.assignedTo || '').trim(),
+          acceptedAgentName: String(data.acceptedAgentName || '').trim(),
+          assignedAgentId: String(data.assignedAgentId || data.acceptedAgentId || '').trim(),
           applicationNumber: data.applicationNumber || '',
           fullName: data.fullName || '',
           phone: data.phone || '',

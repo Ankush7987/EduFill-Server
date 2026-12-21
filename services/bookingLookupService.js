@@ -166,11 +166,22 @@ function normalizeBookingMeta(record = {}, collectionName, docId) {
             : 'Online')
     ).trim(),
     assignedAgentId: String(
-      record.acceptedAgentEmployeeId || record.acceptedAgentId || record.agentId || ''
+      record.acceptedAgentEmployeeId ||
+        record.acceptedAgentId ||
+        record.assignedAgentId ||
+        record.agentId ||
+        ''
     ).trim(),
-    assignedAgentName: String(
-      record.acceptedAgentName || record.agentName || record.assignedTo || ''
-    ).trim(),
+    assignedAgentName: (() => {
+      const rawName = String(
+        record.acceptedAgentName ||
+          record.assignedAgentName ||
+          record.agentName ||
+          record.assignedTo ||
+          ''
+      ).trim();
+      return rawName.toLowerCase() === 'unassigned' ? '' : rawName;
+    })(),
     paymentStatus: String(record.paymentStatus || '').trim(),
     rawRecord: record,
   };

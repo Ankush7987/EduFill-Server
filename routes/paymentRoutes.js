@@ -240,14 +240,24 @@ router.post('/create-order', requireUserAuth, createOrderLimiter, async (req, re
       });
     }
 
-    const assignedAgentName = String(
-      booking.assignedAgentName || booking.rawRecord?.assignedTo || booking.rawRecord?.acceptedAgentName || ''
+    const cleanAssigneeName = (v) => {
+      const s = String(v || '').trim();
+      return s.toLowerCase() === 'unassigned' ? '' : s;
+    };
+    const assignedAgentName =
+      cleanAssigneeName(booking.assignedAgentName) ||
+      cleanAssigneeName(booking.rawRecord?.assignedAgentName) ||
+      cleanAssigneeName(booking.rawRecord?.assignedTo) ||
+      cleanAssigneeName(booking.rawRecord?.acceptedAgentName);
+    const assignedAgentId = String(
+      booking.assignedAgentId || booking.rawRecord?.assignedAgentId || ''
     ).trim();
-    const assignedAgentId = String(booking.assignedAgentId || '').trim();
     const isExpertAssigned = Boolean(
       assignedAgentId ||
         assignedAgentName ||
-        ['accepted', 'in progress', 'in_progress', 'arrived', 'completed', 'filled'].includes(bookingStatusLower)
+        ['accepted', 'confirmed', 'in progress', 'in_progress', 'arrived', 'completed', 'filled'].includes(
+          bookingStatusLower
+        )
     );
     if (!isExpertAssigned) {
       return res.status(400).json({
