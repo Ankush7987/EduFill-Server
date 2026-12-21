@@ -12,6 +12,8 @@ const CustomPaymentRequest = require('../models/CustomPaymentRequest');
 const { requireUserAuth, optionalUserAuth, requireAdmin } = require('../middleware/firebaseAuth');
 const {
   EXAM_FEE_CATEGORIES,
+  isExamExpiredBySchedule,
+  pruneOrphanExamConfigsSafe,
   resolveServerAmountPaise,
   getEffectiveFillupChargePaise,
   buildAllExamPricingCatalog,
@@ -164,10 +166,10 @@ async function fetchLiveExamFlagsSafe(appLocalsFirestore = null) {
 router.get('/pricing', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   try {
-    const [exams, configDoc, liveExamFlags] = await Promise.all([
+    const [rawExams, configDoc, liveExamFlags] = await Promise.all([
       mongoose.connection.readyState === 1 || process.env.NODE_ENV === 'test'
         ? Exam.find({ status: { $ne: 'Expired' }, isPublished: { $ne: false } })
-            .select('_id title examName conductingBody board department slug category displayStatus stageStatus feeBreakdown fees lastDate examDate isFeatured updatedAt')
+            .select('_id title examName conductingBody board department slug category displayStatus stageStatus status isPublished feeBreakdown fees lastDate examDate isFeatured updatedAt')
             .sort({ isFeatured: -1, updatedAt: -1 })
             .limit(500)
             .lean()
@@ -175,6 +177,14 @@ router.get('/pricing', async (req, res) => {
       PaymentConfig.findOne({ key: 'default' }).lean().catch(() => null),
       fetchLiveExamFlagsSafe(req.app?.locals?.firestore),
     ]);
+
+    const exams = (Array.isArray(rawExams) ? rawExams : []).filter(
+      (ex) => !isExamExpiredBySchedule(ex)
+    );
+
+    if (mongoose.connection.readyState === 1 || process.env.NODE_ENV === 'test') {
+      pruneOrphanExamConfigsSafe({ ExamModel: Exam, PaymentConfigModel: PaymentConfig, configDoc }).catch(() => null);
+    }
 
     const catalog = buildAllExamPricingCatalog({
       exams,

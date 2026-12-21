@@ -12,6 +12,8 @@ const CustomPaymentRequest = require('../models/CustomPaymentRequest');
 const { requireUserAuth, requireAdmin, requireAgent, isAdmin } = require('../middleware/firebaseAuth');
 const {
   EXAM_FEE_CATEGORIES,
+  isExamExpiredBySchedule,
+  pruneOrphanExamConfigsSafe,
   resolveServerAmountPaise,
   getEffectiveFillupChargePaise,
   getEffectivePayoutPerFormPaise,
@@ -831,10 +833,10 @@ async function fetchLiveExamFlagsSafe(appLocalsFirestore = null) {
 router.get('/dashboard/exam-fees', requireUserAuth, requireAgent, dashboardLimiter, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   try {
-    const [exams, configDoc, liveExamFlags] = await Promise.all([
+    const [rawExams, configDoc, liveExamFlags] = await Promise.all([
       mongoose.connection.readyState === 1 || process.env.NODE_ENV === 'test'
-        ? Exam.find({ status: { $ne: 'Expired' } })
-            .select('_id title examName conductingBody board department slug category displayStatus stageStatus feeBreakdown fees lastDate examDate isPublished isFeatured updatedAt')
+        ? Exam.find({ status: { $ne: 'Expired' }, isPublished: { $ne: false } })
+            .select('_id title examName conductingBody board department slug category displayStatus stageStatus status feeBreakdown fees lastDate examDate isPublished isFeatured updatedAt')
             .sort({ isFeatured: -1, updatedAt: -1 })
             .limit(500)
             .lean()
@@ -842,6 +844,18 @@ router.get('/dashboard/exam-fees', requireUserAuth, requireAgent, dashboardLimit
       PaymentConfig.findOne({ key: 'default' }).lean(),
       fetchLiveExamFlagsSafe(req.app?.locals?.firestore),
     ]);
+
+    const exams = (Array.isArray(rawExams) ? rawExams : []).filter(
+      (ex) => !isExamExpiredBySchedule(ex)
+    );
+
+    if (mongoose.connection.readyState === 1 || process.env.NODE_ENV === 'test') {
+      await pruneOrphanExamConfigsSafe({
+        ExamModel: Exam,
+        PaymentConfigModel: PaymentConfig,
+        configDoc,
+      });
+    }
 
     return res.status(200).json({
       success: true,
@@ -931,10 +945,10 @@ router.put('/dashboard/exam-fees', requireUserAuth, requireAdmin, dashboardLimit
       { upsert: true, returnDocument: 'after' }
     );
 
-    const [exams, liveExamFlags] = await Promise.all([
+    const [rawExams, liveExamFlags] = await Promise.all([
       mongoose.connection.readyState === 1 || process.env.NODE_ENV === 'test'
-        ? Exam.find({ status: { $ne: 'Expired' } })
-            .select('_id title examName conductingBody board department slug category displayStatus stageStatus feeBreakdown fees lastDate examDate isPublished isFeatured updatedAt')
+        ? Exam.find({ status: { $ne: 'Expired' }, isPublished: { $ne: false } })
+            .select('_id title examName conductingBody board department slug category displayStatus stageStatus status feeBreakdown fees lastDate examDate isPublished isFeatured updatedAt')
             .sort({ isFeatured: -1, updatedAt: -1 })
             .limit(500)
             .lean()
@@ -942,15 +956,43 @@ router.put('/dashboard/exam-fees', requireUserAuth, requireAdmin, dashboardLimit
       fetchLiveExamFlagsSafe(req.app?.locals?.firestore),
     ]);
 
+    const exams = (Array.isArray(rawExams) ? rawExams : []).filter(
+      (ex) => !isExamExpiredBySchedule(ex)
+    );
+
     return res.status(200).json({
       success: true,
       categories: EXAM_FEE_CATEGORIES,
       defaultFillupChargePaise: getEffectiveFillupChargePaise(updated),
-      exams: buildAllExamPricingCatalog({ exams, configDoc: updated, liveExamFlags }),
+      exams: buildAllExamPricingCatalog({ exams, configDoc: updated, liveExamFlags, respectLiveFlags: false }),
     });
   } catch (err) {
     console.error('Update exam fees error:', err?.message || 'error');
     return res.status(500).json({ success: false, message: 'Failed to save exam fees.' });
+  }
+});
+
+// ============================================================================
+// DELETE /api/payments/dashboard/exam-fees/:examId (Admin only: remove stale/custom fee schedule)
+// ============================================================================
+router.delete('/dashboard/exam-fees/:examId', requireUserAuth, requireAdmin, dashboardLimiter, async (req, res) => {
+  try {
+    const examId = sanitizeText(req.params.examId, 120);
+    if (!examId) {
+      return res.status(400).json({ success: false, message: 'Exam ID is required.' });
+    }
+    await PaymentConfig.findOneAndUpdate(
+      { key: 'default' },
+      {
+        $pull: { examPricingConfigs: { examId } },
+        $set: { updatedByUid: String(req.user.uid) },
+      },
+      { returnDocument: 'after' }
+    );
+    return res.status(200).json({ success: true, message: 'Exam fee schedule removed.' });
+  } catch (err) {
+    console.error('Delete exam fee schedule error:', err?.message || 'error');
+    return res.status(500).json({ success: false, message: 'Failed to remove exam fee schedule.' });
   }
 });
 

@@ -98,6 +98,42 @@ const CORE_PORTAL_EXAMS = [
   },
 ];
 
+function getIstDateKey(date = new Date()) {
+  const parsed = date instanceof Date ? date : new Date(date);
+  if (Number.isNaN(parsed.getTime())) return '';
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(parsed);
+  const byType = Object.fromEntries(parts.map((p) => [p.type, p.value]));
+  return `${byType.year}-${byType.month}-${byType.day}`;
+}
+
+function isExamExpiredBySchedule(examDoc = null, now = new Date()) {
+  if (!examDoc) return true;
+  if (examDoc.isPublished === false) return true;
+  const rawStatus = String(examDoc.status || '').trim().toLowerCase();
+  const rawDisplay = String(examDoc.displayStatus || '').trim().toLowerCase();
+  const rawStage = String(examDoc.stageStatus || '').trim().toLowerCase();
+  if (rawStatus === 'expired' || rawDisplay === 'closed' || rawStage === 'closed') {
+    return true;
+  }
+  const rawLastDate = examDoc.lastDate || examDoc.lastDateToApply;
+  if (rawLastDate) {
+    const parsed = new Date(rawLastDate);
+    if (!Number.isNaN(parsed.getTime())) {
+      const lastKey = getIstDateKey(parsed);
+      const todayKey = getIstDateKey(now);
+      if (lastKey && todayKey && lastKey < todayKey) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function normalizeServiceKey(raw = '') {
   return String(raw || '')
     .toLowerCase()
@@ -390,6 +426,7 @@ function buildAllExamPricingCatalog({
   configDoc = null,
   liveExamFlags = null,
   respectLiveFlags = true,
+  includeExpired = false,
 } = {}) {
   const defaultFillup = getEffectiveFillupChargePaise(configDoc);
   const items = [];
@@ -397,6 +434,7 @@ function buildAllExamPricingCatalog({
   const seenNormalizedTitles = new Set();
 
   for (const examDoc of exams) {
+    if (!includeExpired && isExamExpiredBySchedule(examDoc)) continue;
     const idStr = String(examDoc._id || examDoc.id || '');
     const title = String(examDoc.title || examDoc.examName || '').trim();
     if (!title) continue;
@@ -506,6 +544,9 @@ function buildAllExamPricingCatalog({
     const sid = String(sched?.examId || '').trim();
     const stitle = String(sched?.title || '').trim();
     if (!sid || !stitle) continue;
+    // Database-backed Exam schedules (non-'custom:' IDs) MUST NOT be resurrected
+    // once the Exam document has expired or been deleted from MongoDB.
+    if (!sid.startsWith('custom:')) continue;
     if (
       !isCoreExamAllowedByFlags({
         examId: sid,
@@ -546,11 +587,65 @@ function buildAllExamPricingCatalog({
   return items;
 }
 
+function findOrphanExamScheduleIds({ configDoc = null, existingExamIds = [] } = {}) {
+  const schedules = Array.isArray(configDoc?.examPricingConfigs) ? configDoc.examPricingConfigs : [];
+  if (!schedules.length) return [];
+  const validIds = new Set((existingExamIds || []).map((id) => String(id || '').trim()).filter(Boolean));
+  const orphanIds = [];
+  for (const sched of schedules) {
+    const sid = String(sched?.examId || '').trim();
+    if (!sid || sid.startsWith('core:') || sid.startsWith('custom:')) continue;
+    if (!validIds.has(sid)) {
+      orphanIds.push(sid);
+    }
+  }
+  return orphanIds;
+}
+
+/**
+ * Removes orphaned DB-backed schedules from PaymentConfig when their Exam document
+ * has been deleted (manually or via MongoDB TTL).
+ */
+async function pruneOrphanExamConfigsSafe({ ExamModel, PaymentConfigModel, configDoc } = {}) {
+  try {
+    if (!configDoc || !Array.isArray(configDoc.examPricingConfigs) || !configDoc.examPricingConfigs.length) {
+      return [];
+    }
+    if (!ExamModel || typeof ExamModel.find !== 'function') return [];
+    const candidateIds = configDoc.examPricingConfigs
+      .map((s) => String(s?.examId || '').trim())
+      .filter((sid) => sid && !sid.startsWith('core:') && !sid.startsWith('custom:'));
+    if (!candidateIds.length) return [];
+
+    const existingDocs = await ExamModel.find({ _id: { $in: candidateIds } })
+      .select('_id')
+      .lean();
+    const existingIds = (Array.isArray(existingDocs) ? existingDocs : [])
+      .map((d) => String(d?._id || d?.id || '').trim())
+      .filter(Boolean);
+    const orphanIds = findOrphanExamScheduleIds({ configDoc, existingExamIds: existingIds });
+
+    if (orphanIds.length > 0 && PaymentConfigModel && typeof PaymentConfigModel.updateOne === 'function') {
+      await PaymentConfigModel.updateOne(
+        { key: 'default' },
+        { $pull: { examPricingConfigs: { examId: { $in: orphanIds } } } }
+      ).catch(() => null);
+    }
+    return orphanIds;
+  } catch {
+    return [];
+  }
+}
+
 module.exports = {
   EXAM_FEE_CATEGORIES,
   SERVICE_PRICE_CATALOG_PAISE,
   DEFAULT_EMPLOYEE_PAYOUT_PAISE,
   DEFAULT_FILLUP_CHARGE_PAISE,
+  getIstDateKey,
+  isExamExpiredBySchedule,
+  findOrphanExamScheduleIds,
+  pruneOrphanExamConfigsSafe,
   normalizeServiceKey,
   normalizeCategoryLabel,
   getEffectiveFillupChargePaise,

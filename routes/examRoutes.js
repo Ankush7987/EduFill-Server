@@ -3,11 +3,13 @@
 const express = require('express');
 const Exam = require('../models/Exam');
 const { DISPLAY_STATUSES } = require('../models/Exam');
+const PaymentConfig = require('../models/PaymentConfig');
 const SavedExam = require('../models/SavedExam');
 const { optionalUserAuth, requireUserAuth } = require('../middleware/firebaseAuth');
 const { verifyAdminAccess } = require('../middleware/adminAuth');
 const { BoundedTtlCache, publicHeavyLimiter } = require('../middleware/securityMiddleware');
 const { handleExamNotification } = require('../services/autoNotificationService');
+const { getIstDateKey } = require('../services/paymentPriceConfig');
 
 const router = express.Router();
 
@@ -171,28 +173,35 @@ const normalizeCategory = (category) => {
 };
 
 function computeExamDisplayStatus(exam = {}) {
-  if (exam.displayStatus && DISPLAY_STATUSES.includes(exam.displayStatus)) {
-    return exam.displayStatus;
-  }
-  if (exam.stageStatus && DISPLAY_STATUSES.includes(exam.stageStatus)) {
-    return exam.stageStatus;
-  }
   if (exam.status === 'Expired') return 'Closed';
+  if (exam.displayStatus === 'Closed' || exam.stageStatus === 'Closed') return 'Closed';
 
   const now = new Date();
-  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const todayIst = getIstDateKey(now);
 
   const lastRaw = exam.lastDate;
   if (lastRaw) {
     const last = new Date(lastRaw);
     if (!Number.isNaN(last.getTime())) {
-      const lastDay = new Date(last.getFullYear(), last.getMonth(), last.getDate());
-      const diffDays = Math.ceil((lastDay.getTime() - todayStart.getTime()) / (1000 * 60 * 60 * 24));
-      if (diffDays < 0) {
-        return exam.admitCardDate ? 'Admit Card' : 'Closed';
+      const lastIst = getIstDateKey(last);
+      if (lastIst && todayIst && lastIst < todayIst) {
+        if (exam.displayStatus === 'Admit Card' || exam.stageStatus === 'Admit Card' || exam.admitCardDate) {
+          return 'Admit Card';
+        }
+        return 'Closed';
       }
+      const todayDay = new Date(`${todayIst}T00:00:00.000Z`);
+      const lastDay = new Date(`${lastIst}T00:00:00.000Z`);
+      const diffDays = Math.ceil((lastDay.getTime() - todayDay.getTime()) / (1000 * 60 * 60 * 24));
       if (diffDays <= 5) return 'Closing Soon';
     }
+  }
+
+  if (exam.displayStatus && DISPLAY_STATUSES.includes(exam.displayStatus)) {
+    return exam.displayStatus;
+  }
+  if (exam.stageStatus && DISPLAY_STATUSES.includes(exam.stageStatus)) {
+    return exam.stageStatus;
   }
 
   const startRaw = exam.startDate || exam.applicationStartDate;
@@ -608,6 +617,8 @@ router.get('/', optionalUserAuth, async (req, res) => {
 
       if (statusParam && statusParam !== 'All' && DISPLAY_STATUSES.includes(statusParam)) {
         rawExams = rawExams.filter((item) => computeExamDisplayStatus(item) === statusParam);
+      } else if (!['Expired', 'Closed', 'Admit Card'].includes(statusParam)) {
+        rawExams = rawExams.filter((item) => computeExamDisplayStatus(item) !== 'Closed');
       }
 
       const total = rawExams.length;
@@ -873,6 +884,12 @@ router.delete('/:idOrSlug', verifyAdminAccess, async (req, res) => {
     if (!current) return res.status(404).json({ success: false, message: 'Exam not found.' });
 
     await Exam.findByIdAndDelete(current._id);
+    if (typeof PaymentConfig.updateOne === 'function') {
+      await PaymentConfig.updateOne(
+        { key: 'default' },
+        { $pull: { examPricingConfigs: { examId: String(current._id) } } }
+      ).catch(() => null);
+    }
     invalidateExamsCache();
     req.app.locals.invalidateSitemap?.();
     return res.status(200).json({ success: true, message: 'Exam deleted successfully.' });
