@@ -45,6 +45,8 @@ const firestoreEmployees = new Map();
 const firestoreOtherStudents = new Map();
 const firestoreLiveRequests = new Map();
 const firestoreSlotBookings = new Map();
+const firestoreUsers = new Map();
+const firestoreLowerUsers = new Map();
 
 function clone(val) {
   return val === undefined ? undefined : JSON.parse(JSON.stringify(val));
@@ -321,6 +323,8 @@ const firebaseAdminMock = {
         if (name === 'Other_Students') return makeFirestoreCol(firestoreOtherStudents);
         if (name === 'Live_Form_Requests') return makeFirestoreCol(firestoreLiveRequests);
         if (name === 'Slot_Bookings') return makeFirestoreCol(firestoreSlotBookings);
+        if (name === 'Users') return makeFirestoreCol(firestoreUsers);
+        if (name === 'users') return makeFirestoreCol(firestoreLowerUsers);
         return makeFirestoreCol(new Map());
       },
       async runTransaction(fn) {
@@ -758,6 +762,57 @@ async function runTests() {
     assert.equal(validMeJson.agent.pin, undefined);
     assert.equal(validMeJson.agent.pinHash, undefined);
     console.log('PASS | /agent/me enforces auth/role and restores agent session safely without leaking PIN');
+
+    // 8. Document Privacy & Explicit Share + Optional Save-to-Vault
+    // Request created without shareWithAgent keeps documents unshared
+    assert.equal(stuReqJson.request.sharedWithAgent, false);
+    assert.equal(Object.keys(stuReqJson.request.documents || {}).length, 0);
+
+    // Other student cannot share documents onto Student 1's slot booking (403)
+    const idorShareRes = await fetch(`${baseUrl}/student/bookings/${secondSlotJson.booking.docId}/share-documents`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer student-token-2' },
+      body: JSON.stringify({
+        bookingCollection: 'Slot_Bookings',
+        documents: { profilePicUrl: 'https://cdn.example.com/bad.jpg' },
+        saveToVault: false,
+      }),
+    });
+    assert.equal(idorShareRes.status, 403);
+
+    // Student 1 shares without saving to Vault -> booking gets doc, Users/{uid} stays empty
+    const shareOnlyRes = await fetch(`${baseUrl}/student/bookings/${secondSlotJson.booking.docId}/share-documents`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer student-token-1' },
+      body: JSON.stringify({
+        bookingCollection: 'Slot_Bookings',
+        documents: { profilePicUrl: 'https://cdn.example.com/student1-photo.jpg' },
+        saveToVault: false,
+      }),
+    });
+    const shareOnlyJson = await shareOnlyRes.json();
+    assert.equal(shareOnlyRes.status, 200);
+    assert.equal(shareOnlyJson.sharedWithAgent, true);
+    assert.equal(shareOnlyJson.savedToVault, false);
+    assert.equal(firestoreUsers.has('uid-student-1'), false);
+
+    // Student 1 uploads & checks Save to Vault -> booking merges doc AND Users/{uid}.documents saves it
+    const shareAndSaveRes = await fetch(`${baseUrl}/student/bookings/${secondSlotJson.booking.docId}/share-documents`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer student-token-1' },
+      body: JSON.stringify({
+        bookingCollection: 'Slot_Bookings',
+        documents: { aadharUrl: 'https://cdn.example.com/student1-aadhaar.pdf' },
+        saveToVault: true,
+      }),
+    });
+    const shareAndSaveJson = await shareAndSaveRes.json();
+    assert.equal(shareAndSaveRes.status, 200);
+    assert.equal(shareAndSaveJson.savedToVault, true);
+    assert.equal(shareAndSaveJson.documents.profilePicUrl, 'https://cdn.example.com/student1-photo.jpg');
+    assert.equal(shareAndSaveJson.documents.aadharUrl, 'https://cdn.example.com/student1-aadhaar.pdf');
+    assert.equal(firestoreUsers.get('uid-student-1')?.documents?.aadharUrl, 'https://cdn.example.com/student1-aadhaar.pdf');
+    console.log('PASS | Vault privacy gate + explicit document sharing + optional Save-to-Vault verified');
 
     console.log('\nALL_LIVE_CONNECT_TESTS_PASSED');
   } finally {

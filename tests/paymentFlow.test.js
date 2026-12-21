@@ -466,6 +466,19 @@ function seedBookings() {
     assignedAgentName: 'Rahul Staff',
     paymentStatus: 'Pending',
   });
+
+  bookingsMap.set('booking-unassigned-A4', {
+    bookingId: 'booking-unassigned-A4',
+    bookingCollection: 'LiveRequest',
+    ownerUid: 'uid-student-a',
+    exam: 'NEET UG 2026',
+    serviceType: 'NEET',
+    institute: 'Online',
+    status: 'Searching',
+    assignedAgentId: '',
+    assignedAgentName: '',
+    paymentStatus: 'Pending',
+  });
 }
 
 async function runTests() {
@@ -1030,7 +1043,23 @@ async function runTests() {
       `SC filtered=${dashScJson.payments.length}, General sorted=${dashAdvJson.payments.length}, dailyRows=${dashAdvJson.dailyBreakdown.length}, fillupRev=${dashAdvJson.reconciliation.fillupRevenuePaise}`
     );
 
-    console.log('\nALL_11_PAYMENT_TESTS_PASSED');
+    const unassignedOrderRes = await realFetch(`${baseUrl}/create-order`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer token-student-a',
+      },
+      body: JSON.stringify({ bookingId: 'booking-unassigned-A4', serviceType: 'NEET' }),
+    });
+    const unassignedOrderJson = await unassignedOrderRes.json();
+    assert.equal(unassignedOrderRes.status, 400);
+    assert.equal(unassignedOrderJson.code, 'EXPERT_NOT_ASSIGNED');
+    recordPass(
+      'Test 12: Payment order blocked until an expert is assigned',
+      `Unassigned create-order -> HTTP ${unassignedOrderRes.status} (${unassignedOrderJson.code})`
+    );
+
+    console.log('\nALL_12_PAYMENT_TESTS_PASSED');
   } finally {
     global.fetch = realFetch;
     await new Promise((resolve) => server.close(resolve));

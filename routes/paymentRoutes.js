@@ -240,6 +240,23 @@ router.post('/create-order', requireUserAuth, createOrderLimiter, async (req, re
       });
     }
 
+    const assignedAgentName = String(
+      booking.assignedAgentName || booking.rawRecord?.assignedTo || booking.rawRecord?.acceptedAgentName || ''
+    ).trim();
+    const assignedAgentId = String(booking.assignedAgentId || '').trim();
+    const isExpertAssigned = Boolean(
+      assignedAgentId ||
+        assignedAgentName ||
+        ['accepted', 'in progress', 'in_progress', 'arrived', 'completed', 'filled'].includes(bookingStatusLower)
+    );
+    if (!isExpertAssigned) {
+      return res.status(400).json({
+        success: false,
+        code: 'EXPERT_NOT_ASSIGNED',
+        message: 'Payment opens once an expert is assigned to your form booking.',
+      });
+    }
+
     const existingPaid = await Payment.findOne({
       bookingId: booking.bookingId,
       status: 'paid',

@@ -172,6 +172,7 @@ function normalizeBookingMeta(record = {}, collectionName, docId) {
       record.acceptedAgentName || record.agentName || record.assignedTo || ''
     ).trim(),
     paymentStatus: String(record.paymentStatus || '').trim(),
+    rawRecord: record,
   };
 }
 

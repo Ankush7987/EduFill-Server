@@ -13,6 +13,10 @@ const {
   normalizeCategoryLabel,
 } = require('../services/paymentPriceConfig');
 const {
+  findBookingRecord,
+  normalizeBookingCollection,
+} = require('../services/bookingLookupService');
+const {
   firebaseAuth,
   requireAdmin,
   requireAgent,
@@ -46,7 +50,45 @@ function fail(res, status, message, error = null) {
 }
 
 function hasDocs(docs = {}) {
-  return Object.values(docs || {}).some(Boolean);
+  return Object.values(docs || {}).some((v) => {
+    if (!v) return false;
+    if (typeof v === 'string') return /^https:\/\//i.test(v.trim());
+    if (typeof v === 'object') return /^https:\/\//i.test(String(v.url || v.secure_url || '').trim());
+    return false;
+  });
+}
+
+function sanitizeSharedDocuments(rawDocs) {
+  const clean = {};
+  if (!rawDocs || typeof rawDocs !== 'object') return clean;
+
+  const entries = Array.isArray(rawDocs)
+    ? rawDocs.map((item, idx) => [String(item?.key || item?.id || `doc_${idx + 1}`), item])
+    : Object.entries(rawDocs);
+
+  for (const [rawKey, rawVal] of entries.slice(0, 30)) {
+    const key = String(rawKey || '')
+      .replace(/[^a-zA-Z0-9_-]/g, '_')
+      .slice(0, 60);
+    if (!key || ['__proto__', 'constructor', 'prototype'].includes(key)) continue;
+
+    if (typeof rawVal === 'string') {
+      const url = sanitizeString(rawVal, 1500);
+      if (/^https:\/\/[^\s<>"]+$/i.test(url)) {
+        clean[key] = url;
+      }
+    } else if (rawVal && typeof rawVal === 'object') {
+      const url = sanitizeString(rawVal.url || rawVal.secure_url || rawVal.downloadURL || '', 1500);
+      if (!/^https:\/\/[^\s<>"]+$/i.test(url)) continue;
+      const label = sanitizeString(rawVal.label || rawVal.title || key, 80);
+      if (label && label !== key) {
+        clean[key] = { label, url, uploadedAt: sanitizeString(rawVal.uploadedAt || new Date().toISOString(), 40) };
+      } else {
+        clean[key] = url;
+      }
+    }
+  }
+  return clean;
 }
 
 function normalizeExamMatchKey(value = '') {
@@ -342,14 +384,11 @@ router.post(['/student/request', '/student/live-requests'], firebaseStudentAuth,
       configDoc,
     });
 
-    const safeVault = Array.isArray(rawVault)
-      ? rawVault.slice(0, 20)
-      : rawVault && typeof rawVault === 'object'
-        ? rawVault
-        : {};
-    const mergedDocs = Array.isArray(safeVault)
-      ? { ...documents, vaultItems: safeVault }
-      : { ...safeVault, ...documents };
+    const explicitShare = Boolean(req.body?.shareWithAgent === true);
+    const cleanDirectDocs = sanitizeSharedDocuments(documents);
+    const cleanVaultObj = sanitizeSharedDocuments(rawVault);
+    const sharedDocs = explicitShare ? { ...cleanVaultObj, ...cleanDirectDocs } : {};
+    const docsShared = explicitShare && hasDocs(sharedDocs);
 
     const request = await LiveRequest.create({
       firebaseUserId: req.student.uid,
@@ -366,9 +405,11 @@ router.post(['/student/request', '/student/live-requests'], firebaseStudentAuth,
       paymentAmount: String(Math.round(amountPaise / 100)),
       formFeePaise,
       fillupChargePaise,
-      documents: mergedDocs,
-      vaultDocuments: mergedDocs,
-      hasUploadedDocuments: hasDocs(mergedDocs),
+      documents: sharedDocs,
+      vaultDocuments: sharedDocs,
+      hasUploadedDocuments: docsShared,
+      sharedWithAgent: docsShared,
+      sharedDocumentsAt: docsShared ? new Date() : null,
       status: STATUS.SEARCHING,
       routingStatus: 'created',
     });
@@ -409,6 +450,120 @@ router.get(['/student/requests', '/student/live-requests'], firebaseStudentAuth,
     });
   } catch (error) {
     return fail(res, 500, 'Unable to load requests.', error);
+  }
+});
+
+// Explicit Student Document Sharing (+ optional Save to Vault)
+// Agents & Admins ONLY see documents after the student shares them on this booking/request.
+router.post('/student/bookings/:bookingId/share-documents', firebaseStudentAuth, studentWriteLimiter, async (req, res) => {
+  try {
+    const bookingId = sanitizeString(req.params.bookingId, 160);
+    const bookingCollection = normalizeBookingCollection(req.body?.bookingCollection || '');
+    const saveToVault = Boolean(req.body?.saveToVault === true);
+    const cleanDocs = sanitizeSharedDocuments(req.body?.documents || {});
+
+    if (!bookingId) {
+      return fail(res, 400, 'Booking or Request ID is required.');
+    }
+    if (!hasDocs(cleanDocs)) {
+      return fail(res, 400, 'Please attach or select at least one valid document to share.');
+    }
+
+    const booking = await findBookingRecord({
+      bookingId,
+      bookingCollection,
+      firestore: req.app?.locals?.firestore || null,
+    });
+    if (!booking) {
+      return fail(res, 404, 'Booking or Live Request not found.');
+    }
+    if (!booking.ownerUid || booking.ownerUid !== String(req.student.uid)) {
+      return fail(res, 403, 'Access denied: this booking belongs to another student.');
+    }
+
+    const existingDocs = sanitizeSharedDocuments(
+      booking.rawRecord?.documents || booking.rawRecord?.vaultDocuments || {}
+    );
+    const mergedSharedDocs = { ...existingDocs, ...cleanDocs };
+    const now = new Date();
+    const nowIso = now.toISOString();
+
+    if (booking.bookingCollection === 'LiveRequest') {
+      await LiveRequest.updateOne(
+        { _id: booking.bookingId },
+        {
+          $set: {
+            documents: mergedSharedDocs,
+            vaultDocuments: mergedSharedDocs,
+            hasUploadedDocuments: true,
+            sharedWithAgent: true,
+            sharedDocumentsAt: now,
+          },
+        }
+      );
+    }
+
+    const fsDb = req.app?.locals?.firestore || (admin.apps?.length ? admin.firestore() : null);
+    if (fsDb) {
+      const fsPatch = {
+        documents: mergedSharedDocs,
+        vaultDocuments: mergedSharedDocs,
+        hasUploadedDocuments: true,
+        sharedWithAgent: true,
+        sharedDocumentsAt: nowIso,
+        documentSource: 'student_shared',
+      };
+
+      if (booking.bookingCollection === 'LiveRequest') {
+        const fsReqId = String(booking.rawRecord?.firebaseRequestId || '').trim();
+        if (fsReqId) {
+          await fsDb.collection('Live_Form_Requests').doc(fsReqId).set(fsPatch, { merge: true }).catch(() => {});
+        }
+        const mirrored = await fsDb
+          .collection('Other_Students')
+          .where('liveRequestId', '==', booking.bookingId)
+          .limit(3)
+          .get()
+          .catch(() => null);
+        if (mirrored && !mirrored.empty) {
+          await Promise.allSettled(mirrored.docs.map((d) => d.ref.set(fsPatch, { merge: true })));
+        }
+      } else if (booking.bookingCollection) {
+        await fsDb
+          .collection(booking.bookingCollection)
+          .doc(booking.bookingId)
+          .set(fsPatch, { merge: true })
+          .catch(() => {});
+      }
+
+      if (saveToVault) {
+        // Save standard + shared URL strings safely in Student's Vault profile
+        const vaultPatchDocs = {};
+        for (const [k, v] of Object.entries(cleanDocs)) {
+          vaultPatchDocs[k] = typeof v === 'string' ? v : v.url;
+        }
+        const vaultUpdate = {
+          documents: vaultPatchDocs,
+          updatedAt: nowIso,
+        };
+        await Promise.allSettled([
+          fsDb.collection('Users').doc(String(req.student.uid)).set(vaultUpdate, { merge: true }),
+          fsDb.collection('users').doc(String(req.student.uid)).set(vaultUpdate, { merge: true }),
+        ]);
+      }
+    }
+
+    return ok(res, {
+      bookingId: booking.bookingId,
+      bookingCollection: booking.bookingCollection,
+      documents: mergedSharedDocs,
+      sharedWithAgent: true,
+      sharedDocumentsAt: nowIso,
+      savedToVault: saveToVault,
+    });
+  } catch (error) {
+    console.error('Share documents error:', error.message);
+    return fail(res, 500, 'Unable to share documents right now.', error);
   }
 });
 
@@ -508,6 +663,10 @@ router.post('/slots/book', firebaseStudentAuth, studentWriteLimiter, async (req,
     const rand = Math.floor(100 + Math.random() * 900);
     const bookingId = `EDU-SLOT-${nowStr}${rand}`;
 
+    const slotShareExplicit = Boolean(req.body?.shareWithAgent === true);
+    const slotSharedDocs = slotShareExplicit ? sanitizeSharedDocuments(req.body?.documents || {}) : {};
+    const slotHasSharedDocs = slotShareExplicit && hasDocs(slotSharedDocs);
+
     const docPayload = {
       bookingId,
       userId: String(req.student.uid),
@@ -526,6 +685,11 @@ router.post('/slots/book', firebaseStudentAuth, studentWriteLimiter, async (req,
       slotDate: selectedDate,
       slotTime: selectedSlot,
       message: message || null,
+      documents: slotSharedDocs,
+      vaultDocuments: slotSharedDocs,
+      hasUploadedDocuments: slotHasSharedDocs,
+      sharedWithAgent: slotHasSharedDocs,
+      ...(slotHasSharedDocs ? { sharedDocumentsAt: new Date().toISOString() } : {}),
       status: 'Pending',
       source: 'Book Slot Page',
       paymentStatus: 'Pending',
@@ -592,6 +756,9 @@ router.get('/slots/my', firebaseStudentAuth, async (req, res) => {
           paymentId: data.paymentId || '',
           formFeePaise: Number(data.formFeePaise || 0),
           fillupChargePaise: Number(data.fillupChargePaise || 0),
+          documents: data.documents || data.vaultDocuments || {},
+          sharedWithAgent: Boolean(data.sharedWithAgent || hasDocs(data.documents || {})),
+          sharedDocumentsAt: data.sharedDocumentsAt || null,
           createdAt: data.createdAt?.toDate?.()?.toISOString?.() || data.createdAt || null,
         };
       })
@@ -1217,6 +1384,9 @@ router.get('/agent/:agentKey/slots/available', firebaseAuth, requireAgent, requi
         fillupChargePaise: Number(data.fillupChargePaise || 0),
         paymentId: data.paymentId || '',
         userId: data.userId || data.uid || null,
+        documents: data.documents || data.vaultDocuments || {},
+        sharedWithAgent: Boolean(data.sharedWithAgent || hasDocs(data.documents || {})),
+        sharedDocumentsAt: data.sharedDocumentsAt || null,
         createdAt: data.createdAt?.toDate?.()?.toISOString?.() || data.createdAt || null,
       });
     });

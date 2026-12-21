@@ -30,6 +30,8 @@ const liveRequestSchema = new mongoose.Schema({
   documents: { type: Object, default: {} },
   vaultDocuments: { type: Object, default: {} },
   hasUploadedDocuments: { type: Boolean, default: false },
+  sharedWithAgent: { type: Boolean, default: false },
+  sharedDocumentsAt: { type: Date, default: null },
 
   status: {
     type: String,
