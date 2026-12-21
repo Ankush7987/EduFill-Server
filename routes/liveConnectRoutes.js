@@ -1,3 +1,4 @@
+const crypto = require('node:crypto');
 const express = require('express');
 const mongoose = require('mongoose');
 const rateLimit = require('express-rate-limit');
@@ -7,7 +8,10 @@ const LiveAgent = require('../models/LiveAgent');
 const LiveRequest = require('../models/LiveRequest');
 const LiveOffer = require('../models/LiveOffer');
 const PaymentConfig = require('../models/PaymentConfig');
+const AgentLoginOtp = require('../models/AgentLoginOtp');
 const firebaseStudentAuth = require('../middleware/firebaseStudentAuth');
+const { isDisposableEmailSync } = require('../utils/emailValidator');
+const { sendTransactionalEmail } = require('../utils/mailer');
 const {
   resolveServerAmountPaise,
   normalizeCategoryLabel,
@@ -206,6 +210,68 @@ const agentLoginLimiter = rateLimit({
   skipSuccessfulRequests: true,
   message: { success: false, message: 'Too many failed agent login attempts. Please wait a few minutes.' },
 });
+
+const agentOtpLimiter = rateLimit({
+  windowMs: 10 * 60_000,
+  max: Number(process.env.AGENT_OTP_RATE_LIMIT || 30),
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: () => process.env.NODE_ENV === 'test',
+  message: { success: false, message: 'Too many OTP requests. Please wait a few minutes.' },
+});
+
+const EMAIL_RE = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i;
+const OTP_TTL_MS = 5 * 60_000;
+const OTP_RESEND_COOLDOWN_MS = 30_000;
+
+function getOtpHmacSecret() {
+  return (
+    process.env.JWT_SECRET ||
+    process.env.INTERNAL_API_KEY ||
+    crypto.createHash('sha256').update(String(process.env.MONGO_URI || 'edufills-dev-otp-secret')).digest('hex')
+  );
+}
+
+function hashAgentOtp(challengeId, otp) {
+  return crypto
+    .createHmac('sha256', getOtpHmacSecret())
+    .update(`${String(challengeId)}:${String(otp)}`)
+    .digest('hex');
+}
+
+function maskEmailAddress(email = '') {
+  const clean = String(email || '').trim().toLowerCase();
+  const at = clean.indexOf('@');
+  if (at <= 0) return '***';
+  const local = clean.slice(0, at);
+  const domain = clean.slice(at + 1);
+  const visible = local.length <= 2 ? local[0] : local.slice(0, 2);
+  return `${visible}${'*'.repeat(Math.max(2, Math.min(5, local.length - visible.length)))}@${domain}`;
+}
+
+async function sendAgentOtpEmail({ to, agentName, otp }) {
+  const safeName = sanitizeString(agentName || 'Agent', 80);
+  const subject = `Edufills Agent Login OTP: ${otp}`;
+  const text = [
+    `Hello ${safeName},`,
+    '',
+    `Your Edufills Agent Terminal verification OTP is: ${otp}`,
+    'This OTP is valid for 5 minutes and can only be used once.',
+    '',
+    'If you did not try to log in, please notify your Administrator immediately and change your PIN.',
+  ].join('\n');
+  const html = `
+    <div style="font-family:Arial,sans-serif;max-width:480px;margin:0 auto;padding:24px;border:1px solid #e2e8f0;border-radius:16px;background:#ffffff;">
+      <h2 style="margin:0 0 8px;color:#0f172a;font-size:20px;">Edufills Agent Security Verification</h2>
+      <p style="margin:0 0 18px;color:#475569;font-size:14px;">Hello <strong>${safeName}</strong>, use this 6-digit OTP to complete your Agent Terminal sign-in:</p>
+      <div style="text-align:center;padding:16px;background:#ecfdf5;border:1px solid #a7f3d0;border-radius:12px;margin-bottom:18px;">
+        <span style="font-size:30px;font-weight:800;letter-spacing:8px;color:#065f46;">${otp}</span>
+      </div>
+      <p style="margin:0;color:#64748b;font-size:12px;">Valid for 5 minutes • Do not share this code with anyone.</p>
+    </div>
+  `;
+  await sendTransactionalEmail({ to, subject, text, html });
+}
 
 function sanitizeString(value, maxLength = 500) {
   return String(value || '')
@@ -888,6 +954,13 @@ router.post('/admin/employees', verifyAdminAccess, async (req, res) => {
     if (!name || rawPin.length < 4) {
       return fail(res, 400, 'Employee name and an Access PIN of at least 4 characters are required.');
     }
+    if (!email || !EMAIL_RE.test(email) || isDisposableEmailSync(email)) {
+      return fail(
+        res,
+        400,
+        'A valid official email address (non-disposable) is required so the agent can receive Login OTPs.'
+      );
+    }
 
     const db = admin.firestore();
     const existingSnap = await db.collection('Employees').get();
@@ -895,10 +968,7 @@ router.post('/admin/employees', verifyAdminAccess, async (req, res) => {
       const data = d.data() || {};
       const existingName = String(data.name || '').trim().toLowerCase();
       const existingEmail = String(data.email || '').trim().toLowerCase();
-      return (
-        existingName === name.toLowerCase() ||
-        (email && existingEmail && existingEmail === email)
-      );
+      return existingName === name.toLowerCase() || existingEmail === email;
     });
     if (duplicate) {
       return fail(res, 409, 'An employee with this name or email already exists.');
@@ -907,7 +977,7 @@ router.post('/admin/employees', verifyAdminAccess, async (req, res) => {
     const pinHash = await hashSecret(rawPin);
     const docPayload = {
       name,
-      ...(email ? { email } : {}),
+      email,
       pinHash,
       institute,
       role,
@@ -925,24 +995,180 @@ router.post('/admin/employees', verifyAdminAccess, async (req, res) => {
       employee: {
         id: ref.id,
         name,
-        email: email || undefined,
+        email,
         institute,
         role,
         assignedCount: 0,
         active: true,
       },
-      message: 'Employee added with hashed PIN.',
+      message: 'Employee added with hashed PIN and verified OTP email.',
     });
   } catch (error) {
     return fail(res, 500, 'Failed to create employee.', error);
   }
 });
 
-// Server-side Agent authentication: verifies Name/Email + PIN against Firestore Employees
-// and mints a Firebase Custom Token with { agent: true, staff: true, employeeId }.
+// Admin endpoint to add/update official email (or role/institute/PIN) on an existing employee
+router.patch('/admin/employees/:id', verifyAdminAccess, async (req, res) => {
+  try {
+    if (!admin.apps?.length) {
+      return fail(res, 503, 'Authentication service is unavailable.');
+    }
+    const empId = sanitizeString(req.params.id, 120);
+    if (!empId) return fail(res, 400, 'Employee ID is required.');
+
+    const db = admin.firestore();
+    const empRef = db.collection('Employees').doc(empId);
+    const empSnap = await empRef.get();
+    if (!empSnap.exists) return fail(res, 404, 'Employee not found.');
+
+    const patch = {};
+    if (req.body?.email !== undefined) {
+      const nextEmail = sanitizeString(req.body.email, 160).toLowerCase();
+      if (!nextEmail || !EMAIL_RE.test(nextEmail) || isDisposableEmailSync(nextEmail)) {
+        return fail(res, 400, 'Please enter a valid non-disposable email address.');
+      }
+      const allSnap = await db.collection('Employees').get();
+      const emailConflict = allSnap.docs.some((d) => {
+        if (d.id === empId) return false;
+        return String(d.data()?.email || '').trim().toLowerCase() === nextEmail;
+      });
+      if (emailConflict) {
+        return fail(res, 409, 'This email address is already assigned to another agent.');
+      }
+      patch.email = nextEmail;
+    }
+
+    if (req.body?.name !== undefined) {
+      const nextName = sanitizeString(req.body.name, 120);
+      if (!nextName) return fail(res, 400, 'Name cannot be empty.');
+      patch.name = nextName;
+    }
+    if (req.body?.institute !== undefined) {
+      patch.institute = sanitizeString(req.body.institute, 120) || 'Online';
+    }
+    if (req.body?.role !== undefined) {
+      patch.role = sanitizeString(req.body.role, 120) || 'Form Filling (NEET/JEE)';
+    }
+    if (req.body?.active !== undefined) {
+      patch.active = Boolean(req.body.active);
+    }
+    if (req.body?.pin !== undefined && sanitizeString(req.body.pin, 30)) {
+      const rawPin = sanitizeString(req.body.pin, 30);
+      if (rawPin.length < 4) return fail(res, 400, 'PIN must be at least 4 characters.');
+      patch.pinHash = await hashSecret(rawPin);
+      if (admin.firestore.FieldValue?.delete) {
+        patch.pin = admin.firestore.FieldValue.delete();
+      }
+    }
+
+    if (Object.keys(patch).length === 0) {
+      return fail(res, 400, 'No valid update fields provided.');
+    }
+
+    patch.updatedAt = admin.firestore.FieldValue?.serverTimestamp
+      ? admin.firestore.FieldValue.serverTimestamp()
+      : new Date().toISOString();
+
+    await empRef.set(patch, { merge: true });
+
+    const liveAgentSet = {};
+    if (patch.email) liveAgentSet.email = patch.email;
+    if (patch.name) liveAgentSet.name = patch.name;
+    if (patch.institute) liveAgentSet.institute = patch.institute;
+    if (patch.active !== undefined) liveAgentSet.active = patch.active;
+    if (Object.keys(liveAgentSet).length > 0 && mongoose.connection.readyState === 1) {
+      await LiveAgent.updateOne({ employeeId: empId }, { $set: liveAgentSet }).catch(() => {});
+    }
+
+    const updatedData = { ...(empSnap.data() || {}), ...patch };
+    const { pin: _p, pinHash: _ph, ...safeEmp } = updatedData;
+    return ok(res, { employee: { id: empId, ...safeEmp } });
+  } catch (error) {
+    return fail(res, 500, 'Failed to update employee.', error);
+  }
+});
+
+async function issueAgentAuthSession(db, matchedDoc, empData) {
+  const firebaseUid = `agent_${matchedDoc.id}`;
+  const empEmail = sanitizeString(empData.email || '', 160).toLowerCase();
+  const institute = sanitizeString(empData.institute || 'Online', 120) || 'Online';
+  const isOnlineRole =
+    empData.agentType === 'online' ||
+    empData.isOnlineAgent === true ||
+    institute.toLowerCase().includes('online');
+  const resolvedType = isOnlineRole ? 'online' : 'camp';
+
+  const agentDoc = await LiveAgent.findOneAndUpdate(
+    { employeeId: matchedDoc.id },
+    {
+      $set: {
+        employeeId: matchedDoc.id,
+        name: sanitizeString(empData.name || 'Agent', 120),
+        institute,
+        phone: sanitizeString(empData.phone || empData.mobile || '', 30),
+        email: empEmail,
+        firebaseUid,
+        skills: Array.isArray(empData.skills) && empData.skills.length ? empData.skills : ['ALL'],
+        agentType: resolvedType,
+        active: true,
+        lastHeartbeatAt: new Date(),
+      },
+    },
+    { upsert: true, returnDocument: 'after' }
+  );
+
+  const activeForLogin = agentDoc?._id
+    ? await LiveRequest.find({
+        acceptedAgentId: agentDoc._id,
+        status: { $in: [STATUS.ACCEPTED, STATUS.IN_PROGRESS] },
+      }).limit(1)
+    : [];
+  const verifiedBusy = activeForLogin.length > 0;
+  if (agentDoc?.isBusy && !verifiedBusy) {
+    await LiveAgent.updateOne(
+      { _id: agentDoc._id },
+      { $set: { isBusy: false, currentLiveRequestId: null } }
+    ).catch(() => {});
+    await db
+      .collection('Employees')
+      .doc(matchedDoc.id)
+      .set({ busy: false, isBusy: false, currentLiveRequestId: null, currentStudentId: null }, { merge: true })
+      .catch(() => {});
+  }
+
+  const customToken = await admin.auth().createCustomToken(firebaseUid, {
+    agent: true,
+    staff: true,
+    role: 'agent',
+    employeeId: matchedDoc.id,
+    mfaVerified: true,
+    ...(empEmail ? { email: empEmail } : {}),
+  });
+
+  const { pin: _hiddenPin, pinHash: _hiddenPinHash, ...safeEmpData } = empData;
+
+  return {
+    customToken,
+    agent: {
+      id: matchedDoc.id,
+      employeeId: matchedDoc.id,
+      ...safeEmpData,
+      agentType: resolvedType,
+      isOnlineAgent: isOnlineRole,
+      isLiveOnline: Boolean(agentDoc?.isLiveOnline || empData.isLiveOnline),
+      isBusy: verifiedBusy,
+      busy: verifiedBusy,
+      currentLiveRequestId: verifiedBusy ? agentDoc?.currentLiveRequestId || null : null,
+    },
+  };
+}
+
+// Step 1: Server-side Agent Login (Name + Email + PIN) -> sends 6-digit Email OTP (does NOT issue token until verified)
 router.post('/agent/login', agentLoginLimiter, async (req, res) => {
   try {
     const cleanName = sanitizeString(req.body?.name || req.body?.agentName, 120);
+    const cleanEmail = sanitizeString(req.body?.email || '', 160).toLowerCase();
     const cleanPin = sanitizeString(req.body?.pin, 30);
 
     if (!cleanName || !cleanPin) {
@@ -982,91 +1208,200 @@ router.post('/agent/login', agentLoginLimiter, async (req, res) => {
       return fail(res, 401, 'Invalid Agent Name or Access PIN.');
     }
 
-    // Upgrade legacy plaintext PIN records transparently to scrypt hash on login
+    // Require email registered in Admin Panel before granting login access
+    const registeredEmail = sanitizeString(empData.email || '', 160).toLowerCase();
+    if (!registeredEmail || !EMAIL_RE.test(registeredEmail)) {
+      return res.status(403).json({
+        success: false,
+        code: 'AGENT_EMAIL_REQUIRED',
+        message:
+          'Aapka email Admin Panel me add nahi hai. Pehle Admin Panel -> Team & Agents me jakar apna email add karwayein, uske baad hi login OTP aayega.',
+      });
+    }
+
+    if (cleanEmail && cleanEmail !== registeredEmail) {
+      return res.status(401).json({
+        success: false,
+        code: 'EMAIL_MISMATCH',
+        message: 'Entered email does not match your registered email in Admin Panel.',
+      });
+    }
+
+    // Upgrade legacy plaintext PIN records transparently to scrypt hash
     if (!empData.pinHash && empData.pin !== undefined) {
       const upgradedHash = await hashSecret(cleanPin);
       const deletePinVal = admin.firestore.FieldValue?.delete
         ? admin.firestore.FieldValue.delete()
         : null;
-      await db.collection('Employees').doc(matchedDoc.id).set(
-        { pinHash: upgradedHash, pin: deletePinVal },
-        { merge: true }
-      ).catch(() => {});
+      await db
+        .collection('Employees')
+        .doc(matchedDoc.id)
+        .set({ pinHash: upgradedHash, pin: deletePinVal }, { merge: true })
+        .catch(() => {});
     }
 
-    const firebaseUid = `agent_${matchedDoc.id}`;
-    const empEmail = sanitizeString(empData.email || '', 160).toLowerCase();
-    const institute = sanitizeString(empData.institute || 'Online', 120) || 'Online';
-    const isOnlineRole =
-      empData.agentType === 'online' ||
-      empData.isOnlineAgent === true ||
-      institute.toLowerCase().includes('online');
-    const resolvedType = isOnlineRole ? 'online' : 'camp';
+    const challengeId = crypto.randomBytes(24).toString('hex');
+    const otp = String(crypto.randomInt(100000, 1000000));
+    const otpHash = hashAgentOtp(challengeId, otp);
+    const now = Date.now();
 
-    const agentDoc = await LiveAgent.findOneAndUpdate(
-      { employeeId: matchedDoc.id },
-      {
-        $set: {
-          employeeId: matchedDoc.id,
-          name: sanitizeString(empData.name || cleanName, 120),
-          institute,
-          phone: sanitizeString(empData.phone || empData.mobile || '', 30),
-          email: empEmail,
-          firebaseUid,
-          skills: Array.isArray(empData.skills) && empData.skills.length ? empData.skills : ['ALL'],
-          agentType: resolvedType,
-          active: true,
-          lastHeartbeatAt: new Date(),
-        },
-      },
-      { upsert: true, returnDocument: 'after' }
-    );
-
-    const activeForLogin = agentDoc?._id
-      ? await LiveRequest.find({
-          acceptedAgentId: agentDoc._id,
-          status: { $in: [STATUS.ACCEPTED, STATUS.IN_PROGRESS] },
-        }).limit(1)
-      : [];
-    const verifiedBusy = activeForLogin.length > 0;
-    if (agentDoc?.isBusy && !verifiedBusy) {
-      await LiveAgent.updateOne(
-        { _id: agentDoc._id },
-        { $set: { isBusy: false, currentLiveRequestId: null } }
-      ).catch(() => {});
-      await db.collection('Employees').doc(matchedDoc.id).set(
-        { busy: false, isBusy: false, currentLiveRequestId: null, currentStudentId: null },
-        { merge: true }
-      ).catch(() => {});
-    }
-
-    const customToken = await admin.auth().createCustomToken(firebaseUid, {
-      agent: true,
-      staff: true,
-      role: 'agent',
+    await AgentLoginOtp.create({
+      challengeId,
       employeeId: matchedDoc.id,
-      ...(empEmail ? { email: empEmail } : {}),
+      agentName: sanitizeString(empData.name || cleanName, 120),
+      email: registeredEmail,
+      otpHash,
+      attempts: 0,
+      maxAttempts: 5,
+      consumed: false,
+      resendAvailableAt: new Date(now + OTP_RESEND_COOLDOWN_MS),
+      expiresAt: new Date(now + OTP_TTL_MS),
     });
 
-    const { pin: _hiddenPin, pinHash: _hiddenPinHash, ...safeEmpData } = empData;
+    try {
+      await sendAgentOtpEmail({
+        to: registeredEmail,
+        agentName: empData.name || cleanName,
+        otp,
+      });
+    } catch (mailErr) {
+      await AgentLoginOtp.deleteOne({ challengeId }).catch(() => {});
+      const status = mailErr?.code === 'EMAIL_SERVICE_UNCONFIGURED' ? 503 : 502;
+      return fail(res, status, mailErr?.message || 'Unable to send OTP email right now.');
+    }
 
     return ok(res, {
-      customToken,
-      agent: {
-        id: matchedDoc.id,
-        employeeId: matchedDoc.id,
-        ...safeEmpData,
-        agentType: resolvedType,
-        isOnlineAgent: isOnlineRole,
-        isLiveOnline: Boolean(agentDoc?.isLiveOnline || empData.isLiveOnline),
-        isBusy: verifiedBusy,
-        busy: verifiedBusy,
-        currentLiveRequestId: verifiedBusy ? agentDoc?.currentLiveRequestId || null : null,
-      },
+      otpRequired: true,
+      challengeId,
+      maskedEmail: maskEmailAddress(registeredEmail),
+      expiresInSeconds: Math.round(OTP_TTL_MS / 1000),
+      resendCooldownSeconds: Math.round(OTP_RESEND_COOLDOWN_MS / 1000),
+      message: 'A 6-digit OTP has been sent to your registered email.',
     });
   } catch (error) {
     console.error('Agent login error:', error.message);
     return fail(res, 500, 'Unable to sign in agent right now.', error);
+  }
+});
+
+// Step 2: Verify 6-digit Email OTP -> issues isolated Firebase Custom Token
+router.post('/agent/verify-otp', agentOtpLimiter, async (req, res) => {
+  try {
+    const challengeId = sanitizeString(req.body?.challengeId, 100);
+    const cleanOtp = sanitizeString(req.body?.otp, 12).replace(/\D/g, '');
+
+    if (!challengeId || !/^\d{6}$/.test(cleanOtp)) {
+      return fail(res, 400, 'Valid challenge ID and 6-digit OTP are required.');
+    }
+    if (!admin.apps?.length) {
+      return fail(res, 503, 'Authentication service is unavailable.');
+    }
+
+    const challenge = await AgentLoginOtp.findOne({ challengeId });
+    if (!challenge || challenge.consumed || new Date(challenge.expiresAt).getTime() <= Date.now()) {
+      return fail(res, 400, 'OTP expired or invalid. Please sign in again.');
+    }
+
+    if (challenge.attempts >= challenge.maxAttempts) {
+      await AgentLoginOtp.updateOne({ _id: challenge._id }, { $set: { consumed: true } }).catch(() => {});
+      return fail(res, 429, 'Too many incorrect OTP attempts. Please sign in again.');
+    }
+
+    const candidateHash = hashAgentOtp(challengeId, cleanOtp);
+    const expectedBuf = Buffer.from(String(challenge.otpHash), 'hex');
+    const actualBuf = Buffer.from(candidateHash, 'hex');
+    const matches =
+      expectedBuf.length === actualBuf.length && crypto.timingSafeEqual(expectedBuf, actualBuf);
+
+    if (!matches) {
+      const nextAttempts = challenge.attempts + 1;
+      const exhausted = nextAttempts >= challenge.maxAttempts;
+      await AgentLoginOtp.updateOne(
+        { _id: challenge._id },
+        { $set: { attempts: nextAttempts, ...(exhausted ? { consumed: true } : {}) } }
+      );
+      return fail(
+        res,
+        exhausted ? 429 : 401,
+        exhausted
+          ? 'Too many incorrect OTP attempts. Please sign in again.'
+          : `Incorrect OTP. ${challenge.maxAttempts - nextAttempts} attempt(s) remaining.`
+      );
+    }
+
+    const claimed = await AgentLoginOtp.findOneAndUpdate(
+      { _id: challenge._id, consumed: false },
+      { $set: { consumed: true } },
+      { new: true }
+    );
+    if (!claimed) {
+      return fail(res, 400, 'This OTP has already been used. Please sign in again.');
+    }
+
+    const db = admin.firestore();
+    const matchedDoc = await db.collection('Employees').doc(String(challenge.employeeId)).get();
+    if (!matchedDoc.exists) {
+      return fail(res, 403, 'Agent account no longer exists.');
+    }
+    const empData = matchedDoc.data() || {};
+    if (empData.active === false) {
+      return fail(res, 403, 'This agent account has been deactivated.');
+    }
+
+    const session = await issueAgentAuthSession(db, matchedDoc, empData);
+    return ok(res, session);
+  } catch (error) {
+    console.error('Agent OTP verify error:', error.message);
+    return fail(res, 500, 'Unable to verify OTP right now.', error);
+  }
+});
+
+// Step 2b: Resend 6-digit Email OTP (enforces 30s cooldown)
+router.post('/agent/resend-otp', agentOtpLimiter, async (req, res) => {
+  try {
+    const challengeId = sanitizeString(req.body?.challengeId, 100);
+    if (!challengeId) return fail(res, 400, 'Challenge ID is required.');
+
+    const challenge = await AgentLoginOtp.findOne({ challengeId });
+    if (!challenge || challenge.consumed || new Date(challenge.expiresAt).getTime() <= Date.now()) {
+      return fail(res, 400, 'OTP session expired. Please sign in again.');
+    }
+
+    const waitMs = new Date(challenge.resendAvailableAt).getTime() - Date.now();
+    if (waitMs > 0) {
+      return fail(res, 429, `Please wait ${Math.ceil(waitMs / 1000)}s before requesting a new OTP.`);
+    }
+
+    const otp = String(crypto.randomInt(100000, 1000000));
+    const otpHash = hashAgentOtp(challengeId, otp);
+    const now = Date.now();
+
+    await AgentLoginOtp.updateOne(
+      { _id: challenge._id },
+      {
+        $set: {
+          otpHash,
+          attempts: 0,
+          resendAvailableAt: new Date(now + OTP_RESEND_COOLDOWN_MS),
+          expiresAt: new Date(now + OTP_TTL_MS),
+        },
+      }
+    );
+
+    await sendAgentOtpEmail({
+      to: challenge.email,
+      agentName: challenge.agentName,
+      otp,
+    });
+
+    return ok(res, {
+      maskedEmail: maskEmailAddress(challenge.email),
+      expiresInSeconds: Math.round(OTP_TTL_MS / 1000),
+      resendCooldownSeconds: Math.round(OTP_RESEND_COOLDOWN_MS / 1000),
+      message: 'A new 6-digit OTP has been sent to your registered email.',
+    });
+  } catch (error) {
+    return fail(res, 500, error?.message || 'Unable to resend OTP right now.', error);
   }
 });
 
