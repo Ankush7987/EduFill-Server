@@ -181,9 +181,13 @@ require.cache[require.resolve('../models/LiveOffer')] = { exports: { find: () =>
 require.cache[require.resolve('../models/PaymentConfig')] = { exports: { findOne: () => fakeChain(null) } };
 require.cache[require.resolve('../models/Exam')] = { exports: { findOne: () => fakeChain(null) } };
 require.cache[require.resolve('../models/CustomPaymentRequest')] = { exports: { findOne: () => fakeChain(null) } };
+const { formatErrorDetail } = require('../utils/mailer');
+assert.equal(formatErrorDetail(new AggregateError([Object.assign(new Error(''), { code: 'ETIMEDOUT' })], '')), 'ETIMEDOUT');
+
 require.cache[require.resolve('../utils/mailer')] = {
   exports: {
     isEmailTransportConfigured: () => true,
+    formatErrorDetail,
     sendTransactionalEmail: async (payload) => {
       sentEmails.push(payload);
       return { id: `mail_${sentEmails.length}` };

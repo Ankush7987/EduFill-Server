@@ -8,6 +8,18 @@ function extractEmailAddress(fromHeader = '') {
   return (match ? match[1] : String(fromHeader || '')).trim();
 }
 
+function formatErrorDetail(err) {
+  if (!err) return 'Unknown mail error';
+  if (err.message && String(err.message).trim()) return String(err.message).trim();
+  if (Array.isArray(err.errors) && err.errors.length > 0) {
+    return err.errors
+      .map((e) => e?.message || e?.code || String(e))
+      .filter(Boolean)
+      .join('; ');
+  }
+  return err.code || String(err) || 'Unknown mail error';
+}
+
 function createSmtpReader(socket) {
   let buffer = '';
   const waiters = [];
@@ -68,26 +80,18 @@ function createSmtpReader(socket) {
   };
 }
 
-async function sendViaSmtp({ to, subject, text, html, from }) {
-  const host = String(process.env.SMTP_HOST || 'smtp.gmail.com').trim();
-  const port = Number(process.env.SMTP_PORT || 465);
-  const user = String(process.env.SMTP_USER || '').trim();
-  const pass = String(process.env.SMTP_PASS || '').trim();
-  const secure = process.env.SMTP_SECURE ? process.env.SMTP_SECURE === 'true' : port === 465;
-
-  if (!user || !pass) {
-    throw new Error('SMTP_USER and SMTP_PASS are required for SMTP transport.');
-  }
-
+async function sendViaSmtpAttempt({ to, subject, text, html, from, host, port, user, pass, secure }) {
   const fromAddr = extractEmailAddress(from || user);
-  const timeoutMs = 12_000;
+  const timeoutMs = 7_500;
 
   let socket = secure
-    ? tls.connect({ host, port, servername: host })
-    : net.connect({ host, port });
+    ? tls.connect({ host, port, servername: host, family: 4 })
+    : net.connect({ host, port, family: 4 });
 
   socket.setTimeout(timeoutMs, () => {
-    socket.destroy(new Error('SMTP connection timed out.'));
+    const tErr = new Error(`SMTP connection timed out (${host}:${port}).`);
+    tErr.code = 'ETIMEDOUT';
+    socket.destroy(tErr);
   });
 
   await new Promise((resolve, reject) => {
@@ -104,14 +108,16 @@ async function sendViaSmtp({ to, subject, text, html, from }) {
     }
     const reply = await reader.readReply();
     if (!expectedCodes.includes(reply.code)) {
-      throw new Error(`SMTP error ${reply.code}: ${reply.message}`);
+      const smtpErr = new Error(`SMTP error ${reply.code}: ${reply.message}`);
+      smtpErr.smtpCode = reply.code;
+      throw smtpErr;
     }
     return reply;
   };
 
   try {
     await cmd(null, [220]);
-    await cmd(`EHLO edufills.com`, [250]);
+    await cmd('EHLO edufills.com', [250]);
 
     if (!secure) {
       await cmd('STARTTLS', [220]);
@@ -122,7 +128,7 @@ async function sendViaSmtp({ to, subject, text, html, from }) {
         socket.once('error', reject);
       });
       reader = createSmtpReader(socket);
-      await cmd(`EHLO edufills.com`, [250]);
+      await cmd('EHLO edufills.com', [250]);
     }
 
     await cmd('AUTH LOGIN', [334]);
@@ -168,6 +174,65 @@ async function sendViaSmtp({ to, subject, text, html, from }) {
   } finally {
     reader.detach();
     socket.destroy();
+  }
+}
+
+async function sendViaSmtp({ to, subject, text, html, from }) {
+  const host = String(process.env.SMTP_HOST || 'smtp.gmail.com').trim();
+  const explicitPort = process.env.SMTP_PORT ? Number(process.env.SMTP_PORT) : null;
+  const port = explicitPort || 465;
+  const user = String(process.env.SMTP_USER || '').trim();
+  const rawPass = String(process.env.SMTP_PASS || '').trim();
+  const pass = host.toLowerCase().includes('gmail') ? rawPass.replace(/\s+/g, '') : rawPass;
+  const secure = process.env.SMTP_SECURE ? process.env.SMTP_SECURE === 'true' : port === 465;
+
+  if (!user || !pass) {
+    throw new Error('SMTP_USER and SMTP_PASS are required for SMTP transport.');
+  }
+
+  try {
+    return await sendViaSmtpAttempt({ to, subject, text, html, from, host, port, user, pass, secure });
+  } catch (err) {
+    if (err?.smtpCode === 535) {
+      throw new Error(
+        'SMTP login rejected (535). Please check SMTP_USER and use a valid 16-digit Gmail App Password in SMTP_PASS.'
+      );
+    }
+
+    // If default port 465 failed on connection/timeout, retry once via 587 STARTTLS
+    if (!explicitPort && port === 465 && !err?.smtpCode) {
+      try {
+        return await sendViaSmtpAttempt({
+          to,
+          subject,
+          text,
+          html,
+          from,
+          host,
+          port: 587,
+          user,
+          pass,
+          secure: false,
+        });
+      } catch (err587) {
+        if (err587?.smtpCode === 535) {
+          throw new Error(
+            'SMTP login rejected (535). Please check SMTP_USER and use a valid 16-digit Gmail App Password in SMTP_PASS.'
+          );
+        }
+        const detail = formatErrorDetail(err587);
+        throw new Error(
+          `SMTP port 465/587 blocked or unreachable (${detail}). Render free tier blocks SMTP ports — set BREVO_API_KEY, RESEND_API_KEY, or MAIL_WEBHOOK_URL (HTTPS) in Render Env.`
+        );
+      }
+    }
+
+    const detail = formatErrorDetail(err);
+    throw new Error(
+      err?.smtpCode
+        ? detail
+        : `SMTP delivery failed (${detail}). If Render blocks SMTP ports 465/587, configure BREVO_API_KEY or RESEND_API_KEY (HTTPS API).`
+    );
   }
 }
 
@@ -218,10 +283,31 @@ async function sendViaBrevo({ to, subject, text, html, from }) {
   return data;
 }
 
+async function sendViaWebhook({ to, subject, text, html }) {
+  const url = String(process.env.MAIL_WEBHOOK_URL || '').trim();
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      to,
+      subject,
+      text,
+      html,
+      secret: String(process.env.MAIL_WEBHOOK_SECRET || '').trim(),
+    }),
+  });
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    throw new Error(`Mail webhook failed (${res.status}): ${body.slice(0, 120)}`);
+  }
+  return { ok: true };
+}
+
 function isEmailTransportConfigured() {
   return Boolean(
     String(process.env.RESEND_API_KEY || '').trim() ||
       String(process.env.BREVO_API_KEY || '').trim() ||
+      String(process.env.MAIL_WEBHOOK_URL || '').trim() ||
       (String(process.env.SMTP_USER || '').trim() && String(process.env.SMTP_PASS || '').trim())
   );
 }
@@ -240,12 +326,15 @@ async function sendTransactionalEmail({ to, subject, text, html }) {
   if (String(process.env.BREVO_API_KEY || '').trim()) {
     return sendViaBrevo({ to: cleanTo, subject, text, html, from });
   }
+  if (String(process.env.MAIL_WEBHOOK_URL || '').trim()) {
+    return sendViaWebhook({ to: cleanTo, subject, text, html });
+  }
   if (String(process.env.SMTP_USER || '').trim() && String(process.env.SMTP_PASS || '').trim()) {
     return sendViaSmtp({ to: cleanTo, subject, text, html, from });
   }
 
   const err = new Error(
-    'Email OTP service is not configured on the server yet. Please set SMTP_USER + SMTP_PASS (or RESEND_API_KEY / BREVO_API_KEY) in server environment variables.'
+    'Email OTP service is not configured on the server yet. Please set BREVO_API_KEY, RESEND_API_KEY, MAIL_WEBHOOK_URL, or SMTP_USER + SMTP_PASS in server environment variables.'
   );
   err.code = 'EMAIL_SERVICE_UNCONFIGURED';
   throw err;
@@ -254,4 +343,5 @@ async function sendTransactionalEmail({ to, subject, text, html }) {
 module.exports = {
   isEmailTransportConfigured,
   sendTransactionalEmail,
+  formatErrorDetail,
 };

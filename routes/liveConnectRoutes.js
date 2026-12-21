@@ -11,7 +11,7 @@ const PaymentConfig = require('../models/PaymentConfig');
 const AgentLoginOtp = require('../models/AgentLoginOtp');
 const firebaseStudentAuth = require('../middleware/firebaseStudentAuth');
 const { isDisposableEmailSync } = require('../utils/emailValidator');
-const { sendTransactionalEmail } = require('../utils/mailer');
+const { sendTransactionalEmail, formatErrorDetail } = require('../utils/mailer');
 const {
   resolveServerAmountPaise,
   normalizeCategoryLabel,
@@ -1266,8 +1266,10 @@ router.post('/agent/login', agentLoginLimiter, async (req, res) => {
       });
     } catch (mailErr) {
       await AgentLoginOtp.deleteOne({ challengeId }).catch(() => {});
+      const detail = formatErrorDetail(mailErr);
+      console.error('Agent OTP email send error:', detail);
       const status = mailErr?.code === 'EMAIL_SERVICE_UNCONFIGURED' ? 503 : 502;
-      return fail(res, status, mailErr?.message || 'Unable to send OTP email right now.');
+      return fail(res, status, detail || 'Unable to send OTP email right now.');
     }
 
     return ok(res, {
@@ -1388,11 +1390,18 @@ router.post('/agent/resend-otp', agentOtpLimiter, async (req, res) => {
       }
     );
 
-    await sendAgentOtpEmail({
-      to: challenge.email,
-      agentName: challenge.agentName,
-      otp,
-    });
+    try {
+      await sendAgentOtpEmail({
+        to: challenge.email,
+        agentName: challenge.agentName,
+        otp,
+      });
+    } catch (mailErr) {
+      const detail = formatErrorDetail(mailErr);
+      console.error('Agent OTP resend error:', detail);
+      const status = mailErr?.code === 'EMAIL_SERVICE_UNCONFIGURED' ? 503 : 502;
+      return fail(res, status, detail || 'Unable to resend OTP email right now.');
+    }
 
     return ok(res, {
       maskedEmail: maskEmailAddress(challenge.email),
@@ -1401,7 +1410,7 @@ router.post('/agent/resend-otp', agentOtpLimiter, async (req, res) => {
       message: 'A new 6-digit OTP has been sent to your registered email.',
     });
   } catch (error) {
-    return fail(res, 500, error?.message || 'Unable to resend OTP right now.', error);
+    return fail(res, 500, formatErrorDetail(error) || 'Unable to resend OTP right now.', error);
   }
 });
 
