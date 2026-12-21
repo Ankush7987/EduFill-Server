@@ -194,6 +194,13 @@ function requireAdmin(req, res, next) {
 function requireAgent(req, res, next) {
   if (!req.auth) return res.status(401).json({ success: false, message: 'Authentication required.' });
   if (!isAgent(req.auth)) return res.status(403).json({ success: false, message: 'Agent access required.' });
+  if (!isAdmin(req.auth) && String(req.auth.uid || '').startsWith('agent_') && req.auth.mfaVerified !== true) {
+    return res.status(403).json({
+      success: false,
+      code: 'AGENT_OTP_REQUIRED',
+      message: 'Email OTP verification required. Please log in again with your Email OTP.',
+    });
+  }
   return next();
 }
 

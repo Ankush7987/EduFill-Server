@@ -27,6 +27,21 @@ const fakeAdmin = {
       if (tok === 'admin-tok') {
         return { uid: 'admin-1', email: 'admin@edufill.com', email_verified: true, admin: true };
       }
+      if (tok === 'legacy-agent-no-mfa') {
+        return { uid: 'agent_emp_legacy', agent: true, staff: true, role: 'agent', employeeId: 'emp_legacy' };
+      }
+      if (tok === 'mfa-verified-agent') {
+        return {
+          uid: 'agent_emp_legacy',
+          email: 'legacy.agent@gmail.com',
+          email_verified: true,
+          agent: true,
+          staff: true,
+          role: 'agent',
+          employeeId: 'emp_legacy',
+          mfaVerified: true,
+        };
+      }
       throw new Error('bad token');
     },
     createCustomToken: async (uid, claims) => `custom_${uid}_${claims.employeeId}`,
@@ -104,6 +119,19 @@ const fakeOtpModel = {
 };
 
 const fakeLiveAgent = {
+  findOne: async (query) => {
+    const branches = query?.$or || [query];
+    return (
+      liveAgents.find((a) =>
+        branches.some(
+          (b) =>
+            (b.employeeId && a.employeeId === b.employeeId) ||
+            (b.firebaseUid && a.firebaseUid === b.firebaseUid) ||
+            (b.email && a.email === b.email)
+        )
+      ) || null
+    );
+  },
   findOneAndUpdate: async (filter, update) => {
     let idx = liveAgents.findIndex((a) => a.employeeId === filter.employeeId);
     if (idx === -1) {
@@ -300,6 +328,16 @@ function dispatch(app, method, path, body, token) {
     otp: realOtp,
   });
   assert.equal(r.status, 400);
+
+  // 11. Pre-2FA agent session without mfaVerified claim is rejected on /agent/me
+  r = await dispatch(app, 'GET', '/agent/me', {}, 'legacy-agent-no-mfa');
+  assert.equal(r.status, 403);
+  assert.equal(r.data.code, 'AGENT_OTP_REQUIRED');
+
+  // 12. Post-2FA mfaVerified session restores cleanly on /agent/me
+  r = await dispatch(app, 'GET', '/agent/me', {}, 'mfa-verified-agent');
+  assert.equal(r.status, 200);
+  assert.equal(r.data.agent.email, 'legacy.agent@gmail.com');
 
   console.log('ALL AGENT 2FA OTP TESTS PASSED');
 })().catch((err) => {

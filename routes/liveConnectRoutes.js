@@ -1445,6 +1445,24 @@ router.get('/agent/me', firebaseAuth, requireAgent, async (req, res) => {
       return fail(res, 403, 'This agent account has been deactivated.');
     }
 
+    if (empData && !isAdmin(req.auth)) {
+      const registeredEmail = sanitizeString(empData.email || '', 160).toLowerCase();
+      if (!registeredEmail) {
+        return res.status(403).json({
+          success: false,
+          code: 'AGENT_EMAIL_REQUIRED',
+          message: 'Aapka email Admin Panel me add nahi hai. Pehle Admin Panel me email add karwayein.',
+        });
+      }
+      if (email && email !== registeredEmail) {
+        return res.status(403).json({
+          success: false,
+          code: 'AGENT_OTP_REQUIRED',
+          message: 'Registered email updated. Please log in again with your new Email OTP.',
+        });
+      }
+    }
+
     if (!empData && !agentDoc) {
       if (!isAdmin(req.auth)) {
         return fail(res, 403, 'Agent profile not found or access revoked.');
