@@ -31,6 +31,10 @@ const {
   findBookingRecord,
   syncBookingPaymentState,
 } = require('../services/bookingLookupService');
+const {
+  getOrCreateToolsConfig,
+  activateOrExtendToolsSubscription,
+} = require('../services/toolsSubscriptionService');
 
 const router = express.Router();
 
@@ -1040,6 +1044,22 @@ async function processWebhookEvent(req, res) {
             },
           }
         ).catch(() => {});
+      } else if (updated.bookingCollection === 'ToolsSubscription') {
+        const subConfig = await getOrCreateToolsConfig();
+        await activateOrExtendToolsSubscription({
+          uid: updated.studentUid,
+          durationDays: subConfig.durationDays,
+          pricePaidPaise: updated.amount,
+          planName: subConfig.planName,
+          paymentId: updated.paymentId,
+          orderId: updated.razorpayOrderId || orderId,
+          grantedBy: 'razorpay',
+          actorUid: 'razorpay_webhook',
+          actorRole: 'webhook',
+          grantNote: `Webhook payment ${updated.razorpayPaymentId || razorpayPaymentId}`,
+          firestore: req.app?.locals?.firestore || null,
+        }).catch(() => {});
+        return res.status(200).json({ success: true, status: 'paid' });
       }
 
       await syncBookingPaymentState({

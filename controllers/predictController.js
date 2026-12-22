@@ -305,24 +305,13 @@ async function fallbackLegacyCollegeMatches(input) {
   const scored = scoreCutoffsList(syntheticCutoffDocs, {
     mode: mappedExam === '12th' ? 'marks' : 'rank',
     value: effectiveRank,
+    originalMode: input.mode,
+    originalValue: input.value,
     category: input.category,
     quota: 'All Quotas',
     allowQuotaFallback: true,
-    allowCategoryFallback: true,
-    allowExtendedDream: false,
+    allowCategoryFallback: false,
   });
-
-  if (scored.matched.length === 0 && syntheticCutoffDocs.length > 0) {
-    return scoreCutoffsList(syntheticCutoffDocs.slice(0, 25), {
-      mode: mappedExam === '12th' ? 'marks' : 'rank',
-      value: effectiveRank,
-      category: input.category,
-      quota: 'All Quotas',
-      allowQuotaFallback: true,
-      allowCategoryFallback: true,
-      allowExtendedDream: true,
-    });
-  }
 
   return scored;
 }
@@ -382,12 +371,14 @@ async function handleV2Prediction(req, res) {
     let result = scoreCutoffsList(docs, {
       mode: effectiveMode,
       value: effectiveValue,
+      originalMode: input.mode,
+      originalValue: input.value,
       category: input.category,
       quota: input.quota,
       examName: input.examName,
     });
 
-    // 2nd pass: if 0 matches and CollegeCutoff docs exist, relax city->state->all or quota/category smoothly
+    // 2nd pass: if 0 matches and location had 0 docs, relax city->state->all or quota ONLY for qualifying cutoffs
     if (result.matched.length === 0) {
       if (!docs.length && !isWildcardLocation(input.state) && (!isWildcardLocation(input.district) || !isWildcardLocation(input.city))) {
         docs = filterDocsByCourse(
@@ -416,42 +407,26 @@ async function handleV2Prediction(req, res) {
       }
 
       if (docs.length) {
-        // Relax quota first
         result = scoreCutoffsList(docs, {
           mode: effectiveMode,
           value: effectiveValue,
+          originalMode: input.mode,
+          originalValue: input.value,
           category: input.category,
           quota: input.quota,
           examName: input.examName,
           allowQuotaFallback: true,
+          allowCategoryFallback: false,
         });
         if (result.matched.length) {
           isFallback = true;
           fallbackReason = fallbackReason || 'quota_expanded';
         }
       }
-
-      if (docs.length && result.matched.length === 0) {
-        // Relax category + dream ceiling so student can inspect closest colleges from uploaded data
-        result = scoreCutoffsList(docs, {
-          mode: effectiveMode,
-          value: effectiveValue,
-          category: input.category,
-          quota: input.quota,
-          examName: input.examName,
-          allowQuotaFallback: true,
-          allowCategoryFallback: true,
-          allowExtendedDream: true,
-        });
-        if (result.matched.length) {
-          isFallback = true;
-          fallbackReason = 'extended_reach';
-        }
-      }
     }
 
-    // 3rd pass: if CollegeCutoff collection is empty or has no exam match, bridge legacy `College` docs seamlessly
-    if (result.matched.length === 0) {
+    // 3rd pass: only if CollegeCutoff collection has zero docs for this exam/filter, bridge legacy `College` docs seamlessly
+    if (result.matched.length === 0 && docs.length === 0) {
       const legacyResult = await fallbackLegacyCollegeMatches({
         ...input,
         mode: effectiveMode,
@@ -554,12 +529,13 @@ async function handleV2Prediction(req, res) {
         const extraEvaluated = scoreCutoffsList(extraDocs, {
           mode: baseResult.effectiveMode,
           value: baseResult.effectiveValue,
+          originalMode: input.mode,
+          originalValue: input.value,
           category: input.category,
           quota: input.quota,
           examName: input.examName,
           allowQuotaFallback: true,
-          allowCategoryFallback: true,
-          allowExtendedDream: false,
+          allowCategoryFallback: false,
         });
         for (const item of extraEvaluated.matched) {
           const eligible = item.safetyCategory === 'Safe' || item.safetyCategory === 'Target';

@@ -42,8 +42,12 @@ function getRazorpayCredentials() {
     throw err;
   }
 
-  if (isLiveKey && configuredMode === 'live' && !String(process.env.RAZORPAY_WEBHOOK_SECRET || '').trim()) {
-    const err = new Error('RAZORPAY_WEBHOOK_SECRET must be configured when RAZORPAY_MODE=live.');
+  if (
+    isLiveKey &&
+    (configuredMode === 'live' || process.env.NODE_ENV === 'production') &&
+    !String(process.env.RAZORPAY_WEBHOOK_SECRET || '').trim()
+  ) {
+    const err = new Error('RAZORPAY_WEBHOOK_SECRET must be configured for live Razorpay payments.');
     err.status = 503;
     throw err;
   }

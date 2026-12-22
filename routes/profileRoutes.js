@@ -2,8 +2,10 @@
 
 const express = require('express');
 const admin = require('firebase-admin');
+const rateLimit = require('express-rate-limit');
 const LiveRequest = require('../models/LiveRequest');
 const Payment = require('../models/Payment');
+const RegisteredPhone = require('../models/RegisteredPhone');
 const SavedExam = require('../models/SavedExam');
 const SavedResult = require('../models/SavedResult');
 const UserActivityDay = require('../models/UserActivityDay');
@@ -11,6 +13,17 @@ const { requireUserAuth } = require('../middleware/firebaseAuth');
 const { verifyAdminAccess } = require('../middleware/adminAuth');
 
 const router = express.Router();
+
+const deletionRequestLimiter = rateLimit({
+  windowMs: 15 * 60_000,
+  max: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: 'Too many account deletion requests from this IP. Please try again later.',
+  },
+});
 
 const isObjectId = (val) => /^[0-9a-fA-F]{24}$/.test(String(val || ''));
 
@@ -648,7 +661,110 @@ router.delete('/admin/users/:uid', verifyAdminAccess, async (req, res) => {
   }
 });
 
+// Public (no-login) Account & Data Deletion Request (Google Play Data Safety compliance)
+router.post('/deletion-request', deletionRequestLimiter, async (req, res) => {
+  try {
+    const email = String(req.body?.email || '').trim().toLowerCase().slice(0, 160);
+    const phone = String(req.body?.phone || '').replace(/\D/g, '').slice(-10);
+    const reason = String(req.body?.reason || '').replace(/[\u0000-\u001F\u007F]/g, ' ').trim().slice(0, 500);
+
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please provide the valid registered email address for your Edufills account.',
+      });
+    }
+
+    const requestId = `DEL-${Date.now().toString(36).toUpperCase()}`;
+    if (admin.apps?.length) {
+      const db = admin.firestore();
+      await db.collection('account_deletion_requests').doc(requestId).set({
+        requestId,
+        email,
+        phone: phone || null,
+        reason: reason || null,
+        status: 'pending',
+        source: 'web_public_form',
+        requestedAt: new Date().toISOString(),
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      requestId,
+      message: 'Your account deletion request has been logged. Our privacy team will process it within 7 working days.',
+    });
+  } catch (error) {
+    console.error('Public deletion request error:', error?.message || error);
+    return res.status(500).json({
+      success: false,
+      message: 'Could not submit deletion request. Please email support@edufills.com.',
+    });
+  }
+});
+
 router.use(requireUserAuth);
+
+router.delete('/account', async (req, res) => {
+  try {
+    const uid = String(req.user?.uid || '').trim();
+    if (!uid) {
+      return res.status(401).json({ success: false, message: 'Authentication required.' });
+    }
+
+    const firestoreCleanup = [];
+    if (admin.apps?.length) {
+      const db = admin.firestore();
+      firestoreCleanup.push(
+        db.collection('Users').doc(uid).delete(),
+        db.collection('users').doc(uid).delete(),
+        db.collection('push_tokens').doc(uid).delete()
+      );
+    }
+
+    await Promise.allSettled([
+      ...firestoreCleanup,
+      RegisteredPhone.deleteMany({ uid }),
+      SavedExam.deleteMany({ userId: uid }),
+      SavedResult.deleteMany({ userId: uid }),
+      UserActivityDay.deleteMany({ userId: uid }),
+      LiveRequest.updateMany(
+        { userId: uid },
+        {
+          $set: {
+            name: 'Deleted User',
+            mobile: '',
+            email: '',
+            documents: {},
+            notes: '',
+            deletedAccount: true,
+          },
+        }
+      ),
+      Payment.updateMany(
+        { $or: [{ userId: uid }, { studentUid: uid }] },
+        { $set: { accountDeletedAt: new Date() } }
+      ),
+    ]);
+
+    if (admin.apps?.length) {
+      await admin.auth().deleteUser(uid).catch((err) => {
+        if (err?.code !== 'auth/user-not-found') throw err;
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: 'Your Edufills account and personal data have been permanently deleted.',
+    });
+  } catch (error) {
+    console.error('Self-service account deletion error:', error?.message || error);
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to delete your account. Please try again or contact support@edufills.com.',
+    });
+  }
+});
 
 router.get('/stats', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');

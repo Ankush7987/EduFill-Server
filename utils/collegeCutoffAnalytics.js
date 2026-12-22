@@ -108,8 +108,9 @@ function estimateRankFromMarksUsingDb(rawMarks, docs = [], category = 'General')
     }
   } else if (score <= bottomDb[0]) {
     const delta = bottomDb[0] - score;
-    const tableDiff = Math.max(0, estimateRankFromMarks(score) - estimateRankFromMarks(bottomDb[0]));
-    calculated = Math.max(bottomDb[1], Math.round(bottomDb[1] + Math.max(delta * 400, tableDiff * 0.4)));
+    const tableRank = estimateRankFromMarks(score);
+    const tableDiff = Math.max(0, tableRank - estimateRankFromMarks(bottomDb[0]));
+    calculated = Math.max(tableRank, Math.round(bottomDb[1] + Math.max(delta * 1000, tableDiff)));
   } else {
     for (let i = 0; i < cleanPoints.length - 1; i++) {
       const [m1, r1] = cleanPoints[i];
@@ -407,11 +408,12 @@ function evaluateCollegePrediction(
   {
     mode = 'rank',
     value,
+    originalMode = null,
+    originalValue = null,
     category = 'General',
     quota = 'All Quotas',
     allowQuotaFallback = false,
     allowCategoryFallback = false,
-    allowExtendedDream = false,
   }
 ) {
   const { averageCutoff, trend, rows } = computeAverageAndTrend(
@@ -432,6 +434,24 @@ function evaluateCollegePrediction(
   const validMarks = rows.map((r) => r.closingMarks).filter((v) => v > 0);
   const validRanks = rows.map((r) => r.closingRank).filter((v) => v > 0);
 
+  // If the user searched by Marks/Score and this college stores closingMarks,
+  // never suggest a college whose closing marks are higher than the student's score.
+  if ((effectiveMode === 'marks' || originalMode === 'marks') && validMarks.length > 0) {
+    const studentMarks =
+      effectiveMode === 'marks' ? effectiveValue : Number(originalValue);
+    const lowestYearMarks = Math.min(...validMarks);
+    const marksFloor =
+      lowestYearMarks > 0 ? lowestYearMarks : Number(averageCutoff.marks || 0);
+    if (
+      Number.isFinite(studentMarks) &&
+      studentMarks > 0 &&
+      marksFloor > 0 &&
+      studentMarks < marksFloor
+    ) {
+      return { included: false };
+    }
+  }
+
   // If student searched Marks-wise on a record that only stores Rank, estimate AIR cleanly
   if (effectiveMode === 'marks' && validMarks.length === 0 && validRanks.length > 0) {
     effectiveMode = 'rank';
@@ -444,14 +464,15 @@ function evaluateCollegePrediction(
     const avgMarks = averageCutoff.marks;
     const latestMarks = latest.closingMarks || avgMarks;
     const lowestYearMarks = Math.min(...validMarks);
-    const highestSafeBar = Math.max(avgMarks, latestMarks) + 2;
-    const targetFloor = Math.min(avgMarks, lowestYearMarks) - 12;
-    const dreamFloor = targetFloor - 45;
+    const safeCushion = avgMarks <= 100 ? 1 : 2;
+    const highestSafeBar = Math.max(avgMarks, latestMarks) + safeCushion;
+    const targetFloor = avgMarks > 0 ? Math.min(avgMarks, latestMarks) : lowestYearMarks;
+    const dreamFloor = lowestYearMarks;
 
     let safetyCategory = null;
     if (effectiveValue >= highestSafeBar) safetyCategory = 'Safe';
     else if (effectiveValue >= targetFloor) safetyCategory = 'Target';
-    else if (effectiveValue >= dreamFloor || allowExtendedDream) safetyCategory = 'Dream';
+    else if (effectiveValue >= dreamFloor) safetyCategory = 'Dream';
     else return { included: false };
 
     return {
@@ -465,8 +486,9 @@ function evaluateCollegePrediction(
     };
   }
 
-  // Safe = comfortable cushion so seat is easily secured ("asani se mil jaye")
-  // Target = best competitive colleges right around student's rank worth targeting
+  // Safe = comfortable cushion below strictest closing rank
+  // Target = meets 5-year average / latest closing rank
+  // Dream = within historical 5-year widest closing rank (never worse than all cutoffs)
   if (!validRanks.length) return { included: false };
 
   const avgRank = averageCutoff.rank;
@@ -475,13 +497,13 @@ function evaluateCollegePrediction(
 
   const strictestCutoff = latestRank > 0 ? Math.min(avgRank, latestRank) : avgRank;
   const safeCeiling = strictestCutoff <= 250 ? strictestCutoff : Math.round(strictestCutoff * 0.9);
-  const targetCeiling = Math.max(widestYearRank * 1.1, avgRank + 800);
-  const dreamCeiling = Math.max(widestYearRank * 1.55, avgRank + 3500);
+  const targetCeiling = Math.max(avgRank, latestRank);
+  const dreamCeiling = widestYearRank;
 
   let safetyCategory = null;
   if (effectiveValue <= safeCeiling) safetyCategory = 'Safe';
   else if (effectiveValue <= targetCeiling) safetyCategory = 'Target';
-  else if (effectiveValue <= dreamCeiling || allowExtendedDream) safetyCategory = 'Dream';
+  else if (effectiveValue <= dreamCeiling) safetyCategory = 'Dream';
   else return { included: false };
 
   return {

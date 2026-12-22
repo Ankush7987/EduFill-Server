@@ -588,6 +588,7 @@ app.use('/api/notifications', lazyRoute('./routes/notificationRoutes'));
 app.use('/api/remove-bg',     lazyRoute('./routes/bgRemoveRoutes'));
 app.use('/api/chat',          lazyRoute('./routes/chatRoutes'));
 app.use('/api/payments',      lazyRoute('./routes/paymentRoutes'));
+app.use('/api/tools-subscription', lazyRoute('./routes/toolsSubscriptionRoutes'));
 
 // ── Sitemap ───────────────────────────────────────────────────────────────────
 app.get('/sitemap.xml', publicHeavyLimiter, async (req, res) => {

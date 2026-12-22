@@ -75,7 +75,7 @@ const MGM_SAMPLE = {
   console.log('PASS | 1. 5-year averageCutoff, TOUGHER/EASIER trends & http/https URL validation verified');
 }
 
-// 2. Validate Safe / Target / Dream Classification (Rank-wise & Marks-wise)
+// 2. Validate Safe / Target / Dream Classification & Strict Cutoff Exclusion (Rank-wise & Marks-wise)
 {
   const { record } = validateCollegeCutoffRecord(MGM_SAMPLE, 0);
   const doc = { _id: '65f222222222222222222001', ...record };
@@ -83,21 +83,41 @@ const MGM_SAMPLE = {
   const safeRank = evaluateCollegePrediction(doc, { mode: 'rank', value: 5000, category: 'General', quota: 'Home State' });
   assert.equal(safeRank.safetyCategory, 'Safe');
 
-  const targetRank = evaluateCollegePrediction(doc, { mode: 'rank', value: 7500, category: 'General', quota: 'Home State' });
+  const targetRank = evaluateCollegePrediction(doc, { mode: 'rank', value: 7000, category: 'General', quota: 'Home State' });
   assert.equal(targetRank.safetyCategory, 'Target');
 
-  const dreamRank = evaluateCollegePrediction(doc, { mode: 'rank', value: 9800, category: 'General', quota: 'Home State' });
+  const dreamRank = evaluateCollegePrediction(doc, { mode: 'rank', value: 7500, category: 'General', quota: 'Home State' });
   assert.equal(dreamRank.safetyCategory, 'Dream');
+
+  const worseRank = evaluateCollegePrediction(doc, { mode: 'rank', value: 9800, category: 'General', quota: 'Home State' });
+  assert.equal(worseRank.included, false, 'Rank worse than all closing cutoffs must not be suggested');
 
   const safeMarks = evaluateCollegePrediction(doc, { mode: 'marks', value: 650, category: 'General', quota: 'Home State' });
   assert.equal(safeMarks.safetyCategory, 'Safe');
 
-  const targetMarks = evaluateCollegePrediction(doc, { mode: 'marks', value: 615, category: 'General', quota: 'Home State' });
+  const targetMarks = evaluateCollegePrediction(doc, { mode: 'marks', value: 635, category: 'General', quota: 'Home State' });
   assert.equal(targetMarks.safetyCategory, 'Target');
 
-  const dreamMarks = evaluateCollegePrediction(doc, { mode: 'marks', value: 585, category: 'General', quota: 'Home State' });
+  const dreamMarks = evaluateCollegePrediction(doc, { mode: 'marks', value: 622, category: 'General', quota: 'Home State' });
   assert.equal(dreamMarks.safetyCategory, 'Dream');
-  console.log('PASS | 2. Rank-wise & Marks-wise Safe/Target/Dream classification verified');
+
+  const lowMarks = evaluateCollegePrediction(doc, { mode: 'marks', value: 585, category: 'General', quota: 'Home State' });
+  assert.equal(lowMarks.included, false, 'Marks lower than closing cutoffs must not be suggested');
+
+  const boardLowMarks = evaluateCollegePrediction(
+    {
+      _id: '65f222222222222222222099',
+      examName: '12th',
+      yearlyCutoffs: [
+        { year: 2026, categoryCutoffs: [{ category: 'General', quota: 'All India', closingMarks: 94 }] },
+        { year: 2025, categoryCutoffs: [{ category: 'General', quota: 'All India', closingMarks: 92 }] },
+      ],
+      averageCutoff: { rank: 0, marks: 93 },
+    },
+    { mode: 'marks', value: 80, category: 'General', quota: 'All India' }
+  );
+  assert.equal(boardLowMarks.included, false, 'Lower 12th marks must not match higher closing marks');
+  console.log('PASS | 2. Rank-wise & Marks-wise Safe/Target/Dream & strict exclusion verified');
 }
 
 // 3. In-process Controller tests for bulkJsonUpload (upsert), updateCollegeCutoff, deleteCollegeCutoff & v2 predict
@@ -208,13 +228,28 @@ async function runControllerSuite() {
 
   // 3c. Predict API (rank-wise + DB-calibrated marks-wise + cascading state/city)
   const rankPred = await invoke(predictCtrl.getPredictions, {
-    body: { examName: 'NEET', mode: 'rank', value: 7500, category: 'General', quota: 'Home State', state: 'Madhya Pradesh', district: 'Indore', city: 'Indore' },
+    body: { examName: 'NEET', mode: 'rank', value: 7000, category: 'General', quota: 'Home State', state: 'Madhya Pradesh', district: 'Indore', city: 'Indore' },
   });
   assert.equal(rankPred.statusCode, 200);
   assert.equal(rankPred.body.summary.targetCount, 1);
   assert.equal(rankPred.body.colleges[0].state, 'Madhya Pradesh');
   assert.equal(rankPred.body.colleges[0].officialWebsiteUrl, 'https://www.mgmmcindore.in');
   assert.equal(rankPred.body.colleges[0].yearlyCutoffs.length, 5);
+
+  // Student with low marks or poor rank must receive 0 suggestions (never higher-cutoff colleges)
+  const lowMarksApiRes = await invoke(predictCtrl.getPredictions, {
+    body: { examName: 'NEET', mode: 'marks', value: 450, category: 'General', quota: 'Home State', state: 'Madhya Pradesh' },
+  });
+  assert.equal(lowMarksApiRes.statusCode, 200);
+  assert.equal(lowMarksApiRes.body.totalFound, 0);
+  assert.equal(lowMarksApiRes.body.colleges.length, 0);
+
+  const poorRankApiRes = await invoke(predictCtrl.getPredictions, {
+    body: { examName: 'NEET', mode: 'rank', value: 90000, category: 'General', quota: 'Home State', state: 'Madhya Pradesh' },
+  });
+  assert.equal(poorRankApiRes.statusCode, 200);
+  assert.equal(poorRankApiRes.body.totalFound, 0);
+  assert.equal(poorRankApiRes.body.colleges.length, 0);
 
   const pagedCompactPred = await invoke(predictCtrl.getPredictions, {
     body: {
