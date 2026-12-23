@@ -36,6 +36,7 @@ const router  = express.Router();
 const Blog = require('../models/Blog');
 const { verifyAdminAccess } = require('../middleware/adminAuth');
 const { publicHeavyLimiter } = require('../middleware/securityMiddleware');
+const { applyPublicEdgeCache } = require('../utils/cacheHeaders');
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -429,6 +430,7 @@ router.get('/meta', async (req, res) => {
       categoryCounts[item._id || 'Uncategorized'] = item.count;
     });
 
+    applyPublicEdgeCache(req, res, { maxAgeSec: 180, sMaxAgeSec: 600, swrSec: 3600 });
     return res.status(200).json({ success: true, total, categoryCounts });
   } catch (error) {
     console.error('GET /api/blogs/meta error:', error.message);
@@ -538,6 +540,7 @@ router.get('/', async (req, res) => {
     // Expose pagination info in headers for programmatic clients
     res.setHeader('X-Total-Count', String(total));
     res.setHeader('X-Total-Pages', String(totalPages));
+    applyPublicEdgeCache(req, res, { maxAgeSec: 120, sMaxAgeSec: 600, swrSec: 3600 });
 
     return res.status(200).json({
       success: true,
@@ -620,6 +623,7 @@ router.get('/:idOrSlug', async (req, res) => {
       return res.status(404).json({ success: false, message: 'Blog post not found.' });
     }
 
+    applyPublicEdgeCache(req, res, { maxAgeSec: 180, sMaxAgeSec: 900, swrSec: 3600 });
     return res.status(200).json({
       success: true,
       blog,

@@ -8,6 +8,7 @@ const { optionalUserAuth, requireUserAuth } = require('../middleware/firebaseAut
 const { verifyAdminAccess } = require('../middleware/adminAuth');
 const { BoundedTtlCache } = require('../middleware/securityMiddleware');
 const { handleResultNotification } = require('../services/autoNotificationService');
+const { applyPublicEdgeCache } = require('../utils/cacheHeaders');
 
 const publicRouter = express.Router();
 const adminRouter = express.Router();
@@ -235,6 +236,12 @@ publicRouter.get('/', optionalUserAuth, async (req, res) => {
       isSaved: savedSet.has(String(item._id)),
     }));
 
+    applyPublicEdgeCache(req, res, {
+      maxAgeSec: 60,
+      sMaxAgeSec: 300,
+      swrSec: 1800,
+      varyAuth: true,
+    });
     return res.status(200).json({
       success: true,
       ...cachedPayload,
@@ -276,6 +283,12 @@ publicRouter.get('/:idOrSlug', optionalUserAuth, async (req, res) => {
     }
 
     const enriched = { ...result, isSaved };
+    applyPublicEdgeCache(req, res, {
+      maxAgeSec: 60,
+      sMaxAgeSec: 300,
+      swrSec: 1800,
+      varyAuth: true,
+    });
     return res.status(200).json({
       success: true,
       data: enriched,

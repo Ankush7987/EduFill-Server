@@ -164,10 +164,10 @@ function createInflightGuard({
   };
 }
 
-// Short-window burst limiter (stops rapid concurrent flood bursts per IP)
+// Short-window burst limiter (stops rapid concurrent flood bursts per IP while allowing shared Wi-Fi)
 const burstLimiter = rateLimit({
   windowMs: 10_000,
-  max: Number(process.env.BURST_RATE_LIMIT_MAX || 60),
+  max: Number(process.env.BURST_RATE_LIMIT_MAX || 120),
   standardHeaders: true,
   legacyHeaders: false,
   skip: (req) =>
@@ -184,7 +184,7 @@ const burstLimiter = rateLimit({
 // Global API window limiter
 const globalApiLimiter = rateLimit({
   windowMs: 15 * 60_000,
-  max: Number(process.env.API_RATE_LIMIT_MAX || 500),
+  max: Number(process.env.API_RATE_LIMIT_MAX || 1200),
   standardHeaders: true,
   legacyHeaders: false,
   skip: (req) => req.method === 'OPTIONS' || (req.path && req.path.endsWith('/stream')),
@@ -226,7 +226,7 @@ const adminAuthFailureLimiter = rateLimit({
 // Public DB/compute heavy endpoints (college predictor, sitemap, mock tests)
 const publicHeavyLimiter = rateLimit({
   windowMs: 60_000,
-  max: Number(process.env.PUBLIC_HEAVY_RATE_LIMIT || 60),
+  max: Number(process.env.PUBLIC_HEAVY_RATE_LIMIT || 180),
   standardHeaders: true,
   legacyHeaders: false,
   skip: (req) => req.method === 'OPTIONS',

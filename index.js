@@ -28,6 +28,7 @@ const Exam        = require('./models/Exam');
 const ExamResult  = require('./models/ExamResult');
 const { startLiveOfferTimeoutJob } = require('./jobs/liveOfferTimeoutJob');
 const { startFirestoreLiveBridge } = require('./jobs/firestoreLiveBridge');
+const { startChatMediaCleanupJob } = require('./jobs/chatMediaCleanupJob');
 
 // ─────────────────────────────────────────────
 // ENVIRONMENT CONFIG
@@ -383,6 +384,7 @@ app.use(createInflightGuard());
 const defaultAllowedOrigins = [
   'https://edufills.com',
   'https://www.edufills.com',
+  'https://api.edufills.com',
   'https://aapki-website.vercel.app',
   'http://localhost:5173',
   'http://127.0.0.1:5173',
@@ -737,6 +739,9 @@ const startServer = async () => {
 
         try { startFirestoreLiveBridge(); }
         catch (e) { console.error('Firestore bridge failed:', e.message); }
+
+        try { startChatMediaCleanupJob(); }
+        catch (e) { console.error('Chat media cleanup job failed:', e.message); }
 
         startAntiSleep();
       });

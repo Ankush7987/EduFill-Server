@@ -8,6 +8,7 @@ const {
   estimateRankFromMarksUsingDb,
   evaluateCollegePrediction,
 } = require('../utils/collegeCutoffAnalytics');
+const { applyPublicEdgeCache } = require('../utils/cacheHeaders');
 
 const CATEGORIES = new Set(['General', 'OBC', 'EWS', 'SC', 'ST']);
 const CATEGORY_KEYS = ['General', 'OBC', 'EWS', 'SC', 'ST'];
@@ -988,10 +989,13 @@ exports.getDropdownOptions = async (req, res) => {
   }
 };
 
-exports.getPredictorMeta = async (_req, res) => {
+exports.getPredictorMeta = async (req, res) => {
   try {
     const cached = metaCache.get('meta');
-    if (cached) return res.status(200).json(cached);
+    if (cached) {
+      applyPublicEdgeCache(req, res, { maxAgeSec: 180, sMaxAgeSec: 600, swrSec: 3600 });
+      return res.status(200).json(cached);
+    }
 
     const byExam = { NEET: 0, '12th': 0 };
     const coursesByExam = { NEET: [], '12th': [] };
@@ -1141,6 +1145,7 @@ exports.getPredictorMeta = async (_req, res) => {
       cutoffFacets: cutoffStats,
     };
     metaCache.set('meta', response);
+    applyPublicEdgeCache(req, res, { maxAgeSec: 180, sMaxAgeSec: 600, swrSec: 3600 });
     return res.status(200).json(response);
   } catch (error) {
     console.error('Meta error:', error);
@@ -1157,7 +1162,7 @@ exports.getCollegeCutoffDetail = async (req, res) => {
 
     const cached = collegeDetailCache.get(id);
     if (cached) {
-      res.setHeader('Cache-Control', 'public, max-age=300');
+      applyPublicEdgeCache(req, res, { maxAgeSec: 300, sMaxAgeSec: 900, swrSec: 3600 });
       return res.status(200).json(cached);
     }
 
@@ -1188,7 +1193,7 @@ exports.getCollegeCutoffDetail = async (req, res) => {
     };
 
     collegeDetailCache.set(id, payload);
-    res.setHeader('Cache-Control', 'public, max-age=300');
+    applyPublicEdgeCache(req, res, { maxAgeSec: 300, sMaxAgeSec: 900, swrSec: 3600 });
     return res.status(200).json(payload);
   } catch (error) {
     console.error('College detail error:', error);
@@ -1245,7 +1250,7 @@ exports.getCollegeDirectory = async (req, res) => {
       );
     }
 
-    res.setHeader('Cache-Control', 'public, max-age=300');
+    applyPublicEdgeCache(req, res, { maxAgeSec: 300, sMaxAgeSec: 900, swrSec: 3600 });
     return res.status(200).json({
       success: true,
       total: items.length,

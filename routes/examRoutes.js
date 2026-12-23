@@ -10,6 +10,7 @@ const { verifyAdminAccess } = require('../middleware/adminAuth');
 const { BoundedTtlCache, publicHeavyLimiter } = require('../middleware/securityMiddleware');
 const { handleExamNotification } = require('../services/autoNotificationService');
 const { getIstDateKey } = require('../services/paymentPriceConfig');
+const { applyPublicEdgeCache } = require('../utils/cacheHeaders');
 
 const router = express.Router();
 
@@ -530,6 +531,7 @@ router.get('/seo-sitemap-feed', publicHeavyLimiter, async (req, res) => {
       .sort({ updatedAt: -1 })
       .lean();
 
+    applyPublicEdgeCache(req, res, { maxAgeSec: 300, sMaxAgeSec: 1800, swrSec: 3600 });
     return res.status(200).json({
       success: true,
       count: activeExams.length,
@@ -563,9 +565,14 @@ router.get('/admin', verifyAdminAccess, async (req, res) => {
   }
 });
 
-// PUBLIC LIST (Paginated, fresh, optional user isSaved merge)
+// PUBLIC LIST (Paginated, fresh, optional user isSaved merge; anonymous responses CDN-cacheable)
 router.get('/', optionalUserAuth, async (req, res) => {
-  setNoCacheHeaders(res);
+  applyPublicEdgeCache(req, res, {
+    maxAgeSec: 60,
+    sMaxAgeSec: 300,
+    swrSec: 1800,
+    varyAuth: true,
+  });
   try {
     const category = sanitizeText(req.query.category, 80);
     const search = sanitizeText(req.query.search, 100);
@@ -738,7 +745,12 @@ router.post('/:idOrSlug/duplicate', verifyAdminAccess, async (req, res) => {
 
 // PUBLIC DETAIL
 router.get('/:idOrSlug', optionalUserAuth, async (req, res) => {
-  setNoCacheHeaders(res);
+  applyPublicEdgeCache(req, res, {
+    maxAgeSec: 60,
+    sMaxAgeSec: 300,
+    swrSec: 1800,
+    varyAuth: true,
+  });
   try {
     const key = sanitizeText(req.params.idOrSlug, MAX_SLUG);
     const cacheKey = `detail:${key.toLowerCase()}`;
