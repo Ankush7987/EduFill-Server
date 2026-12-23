@@ -138,7 +138,6 @@ const buildSitemapXml = ({ blogs = [], exams = [], results = [], mockTests = [] 
     { loc: '/tools/resizer',        priority: '0.85', changefreq: 'weekly'  },
     { loc: '/tools/pdf-maker',      priority: '0.85', changefreq: 'weekly'  },
     { loc: '/tools/pdf-compressor', priority: '0.85', changefreq: 'weekly'  },
-    { loc: '/vault',                priority: '0.8',  changefreq: 'weekly'  },
     { loc: '/about',                priority: '0.8',  changefreq: 'monthly' },
     { loc: '/contact',              priority: '0.8',  changefreq: 'monthly' },
     { loc: '/feedback',             priority: '0.6',  changefreq: 'monthly' },
@@ -656,20 +655,33 @@ app.get('/sitemap.xml', publicHeavyLimiter, async (req, res) => {
 
 // ── robots.txt ────────────────────────────────────────────────────────────────
 app.get('/robots.txt', (req, res) => {
-  res.setHeader('Content-Type',  'text/plain');
+  res.setHeader('Content-Type',  'text/plain; charset=utf-8');
   res.setHeader('Cache-Control', 'public, max-age=86400');
   res.status(200).send(
     [
       'User-agent: *',
       'Allow: /',
       '',
-      '# Block admin/private paths',
+      '# Block admin/private/transactional paths',
       'Disallow: /admin',
       'Disallow: /admin/',
       'Disallow: /agent',
       'Disallow: /admin-secret-panel',
       'Disallow: /api/',
       'Disallow: /forms/',
+      'Disallow: /pay/',
+      'Disallow: /delete-account',
+      '',
+      'User-agent: OAI-SearchBot',
+      'Allow: /',
+      'User-agent: GPTBot',
+      'Allow: /',
+      'User-agent: ClaudeBot',
+      'Allow: /',
+      'User-agent: PerplexityBot',
+      'Allow: /',
+      'User-agent: Google-Extended',
+      'Allow: /',
       '',
       `Sitemap: ${SITE_URL}/sitemap.xml`,
     ].join('\n')
