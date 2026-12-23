@@ -515,7 +515,8 @@ router.get('/', async (req, res) => {
     const skip  = (page - 1) * limit;
 
     const filter = buildPublicListFilter(req.query);
-    const hasTextSearch = Boolean(sanitizeString(req.query.search, 100));
+    const searchKeyword = sanitizeString(req.query.search, 100);
+    const hasTextSearch = Boolean(searchKeyword);
 
     // When text search is active, sort by relevance score first.
     const sort = hasTextSearch
@@ -527,13 +528,40 @@ router.get('/', async (req, res) => {
       ? `${BLOG_LIST_FIELDS} score`
       : BLOG_LIST_FIELDS;
 
-    const query = Blog.find(filter).select(projection).sort(sort).skip(skip).limit(limit);
-    if (hasTextSearch) query.select({ score: { $meta: 'textScore' } });
+    let blogs;
+    let total;
+    try {
+      const query = Blog.find(filter).select(projection).sort(sort).skip(skip).limit(limit);
+      if (hasTextSearch) query.select({ score: { $meta: 'textScore' } });
 
-    const [blogs, total] = await Promise.all([
-      query.lean(),
-      Blog.countDocuments(filter),
-    ]);
+      [blogs, total] = await Promise.all([
+        query.lean(),
+        Blog.countDocuments(filter),
+      ]);
+    } catch (queryErr) {
+      // Fallback safely if MongoDB $text index has not been created yet
+      if (
+        hasTextSearch &&
+        (queryErr?.code === 27 || /text index required/i.test(String(queryErr?.message || '')))
+      ) {
+        const regexFilter = { ...filter };
+        delete regexFilter.$text;
+        const rx = new RegExp(escapeRegex(searchKeyword), 'i');
+        regexFilter.$or = [{ title: rx }, { excerpt: rx }, { category: rx }, { tags: rx }];
+
+        [blogs, total] = await Promise.all([
+          Blog.find(regexFilter)
+            .select(BLOG_LIST_FIELDS)
+            .sort({ publishedAt: -1, createdAt: -1, _id: -1 })
+            .skip(skip)
+            .limit(limit)
+            .lean(),
+          Blog.countDocuments(regexFilter),
+        ]);
+      } else {
+        throw queryErr;
+      }
+    }
 
     const totalPages = Math.max(1, Math.ceil(total / limit));
 

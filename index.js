@@ -375,7 +375,9 @@ server.keepAliveTimeout    = Number(process.env.SERVER_KEEPALIVE_TIMEOUT_MS || 6
 server.maxRequestsPerSocket = Number(process.env.SERVER_MAX_REQ_PER_SOCKET || 100);
 
 app.disable('x-powered-by');
-app.set('trust proxy', 1);
+// Render (1 hop) + Cloudflare Orange-Cloud proxy (2nd hop) requires 2 proxy hops
+// so req.ip resolves the real student IP instead of sharing one Cloudflare edge IP bucket.
+app.set('trust proxy', Number(process.env.TRUST_PROXY_HOPS || 2));
 
 // Backpressure / concurrency guard before body parsing or DB work
 app.use(createInflightGuard());

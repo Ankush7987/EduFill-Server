@@ -132,7 +132,14 @@ FakePayment.create = async (doc) => {
 };
 
 require.cache[require.resolve('firebase-admin')] = { exports: fakeAdmin };
-require.cache[require.resolve('mongoose')] = { exports: { connection: { readyState: 1 } } };
+require.cache[require.resolve('mongoose')] = {
+  exports: {
+    connection: { readyState: 1 },
+    Schema: function MockSchema() {},
+    models: {},
+    model: () => ({}),
+  },
+};
 require.cache[require.resolve('../models/Exam')] = { exports: { findOne: () => makeChain(null), findById: () => makeChain(null) } };
 require.cache[require.resolve('../models/Payment')] = { exports: FakePayment };
 require.cache[require.resolve('../models/PaymentConfig')] = {
