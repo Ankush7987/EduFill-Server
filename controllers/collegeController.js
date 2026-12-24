@@ -205,8 +205,9 @@ exports.uploadPdfPreview = async (req, res) => {
     }
 
     const exam = sanitizeStr(req.body?.exam || 'NEET', 40) || 'NEET';
-    const dataBuffer = fs.readFileSync(filePath);
+    let dataBuffer = await fs.promises.readFile(filePath);
     const parsed = await parseCollegePdfBuffer(dataBuffer, { exam });
+    dataBuffer = null;
 
     if (!parsed.colleges || parsed.colleges.length === 0) {
       return res.status(400).json({
@@ -333,8 +334,9 @@ exports.uploadAndParsePDF = async (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
 
-    const dataBuffer = fs.readFileSync(filePath);
+    let dataBuffer = await fs.promises.readFile(filePath);
     const parsed = await parseCollegePdfBuffer(dataBuffer, { exam: 'NEET' });
+    dataBuffer = null;
 
     if (!parsed.colleges || parsed.colleges.length === 0) {
       return res.status(400).json({ error: 'No valid data extracted. Check PDF format.' });
@@ -420,7 +422,7 @@ exports.getAdminData = async (req, res) => {
 // 2B. COMPLETE EXPORT ENDPOINT (NO 300-row cap — returns full DB for PDF Export!)
 exports.exportColleges = async (req, res) => {
   try {
-    await refreshCache();
+    if (!cachedColleges) await refreshCache();
     if (!cachedColleges) {
       return res.status(503).json({
         success: false,

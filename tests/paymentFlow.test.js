@@ -1059,7 +1059,72 @@ async function runTests() {
       `Unassigned create-order -> HTTP ${unassignedOrderRes.status} (${unassignedOrderJson.code})`
     );
 
-    console.log('\nALL_12_PAYMENT_TESTS_PASSED');
+    // ------------------------------------------------------------------
+    // TEST 13: Custom shareable payment link heals via Razorpay Webhook even without client /verify
+    // ------------------------------------------------------------------
+    const whCustomCreateRes = await realFetch(`${baseUrl}/dashboard/payment-requests`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer token-owner-email-admin',
+      },
+      body: JSON.stringify({
+        title: 'CUET Correction Link',
+        exam: 'CUET UG 2026',
+        category: 'General',
+        formFeePaise: 50000,
+        fillupChargePaise: 5000,
+        studentName: 'Priya Sharma',
+      }),
+    });
+    assert.equal(whCustomCreateRes.status, 201);
+    const whReqId = (await whCustomCreateRes.json()).paymentRequest.requestId;
+
+    const whCustomOrderRes = await realFetch(`${baseUrl}/request/${whReqId}/create-order`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    const whCustomOrderJson = await whCustomOrderRes.json();
+    assert.equal(whCustomOrderRes.status, 201);
+
+    const customWhBuf = Buffer.from(
+      JSON.stringify({
+        event: 'payment.captured',
+        payload: {
+          payment: {
+            entity: {
+              id: 'pay_customWebhook013',
+              order_id: whCustomOrderJson.orderId,
+              amount: 55000,
+              currency: 'INR',
+              method: 'upi',
+            },
+          },
+        },
+      }),
+      'utf8'
+    );
+    const customWhRes = await realFetch(`${baseUrl}/webhook`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Razorpay-Signature': signWebhook(customWhBuf),
+        'X-Razorpay-Event-Id': 'evt_custom_link_013',
+      },
+      body: customWhBuf,
+    });
+    assert.equal(customWhRes.status, 200);
+    assert.equal((await customWhRes.json()).status, 'paid');
+
+    const whPublicAfter = await (await realFetch(`${baseUrl}/request/${whReqId}`)).json();
+    assert.equal(whPublicAfter.request.status, 'paid');
+    recordPass(
+      'Test 13: Custom shareable link healed cleanly by Razorpay webhook without client /verify',
+      `requestId=${whReqId} transitioned pending -> paid via webhook`
+    );
+
+    console.log('\nALL_13_PAYMENT_TESTS_PASSED');
   } finally {
     global.fetch = realFetch;
     await new Promise((resolve) => server.close(resolve));

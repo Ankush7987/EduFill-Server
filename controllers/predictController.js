@@ -45,11 +45,14 @@ class BoundedTtlCache {
   }
 }
 
-const predictionCache = new BoundedTtlCache({ ttlMs: 10 * 60_000, maxEntries: 5_000 });
-const collegeDetailCache = new BoundedTtlCache({ ttlMs: 10 * 60_000, maxEntries: 1_500 });
+const predictionCache = new BoundedTtlCache({ ttlMs: 10 * 60_000, maxEntries: 800 });
+const collegeDetailCache = new BoundedTtlCache({ ttlMs: 10 * 60_000, maxEntries: 500 });
 const directoryCache = new BoundedTtlCache({ ttlMs: 10 * 60_000, maxEntries: 20 });
-const dropdownCache = new BoundedTtlCache({ ttlMs: 10 * 60_000, maxEntries: 2_000 });
+const dropdownCache = new BoundedTtlCache({ ttlMs: 10 * 60_000, maxEntries: 600 });
 const metaCache = new BoundedTtlCache({ ttlMs: 10 * 60_000, maxEntries: 10 });
+const PREDICT_SELECT_FIELDS =
+  '_id collegeName state district city examName course officialWebsiteUrl yearlyCutoffs averageCutoff trend';
+const PREDICT_QUERY_LIMIT = 2_500;
 const isValidObjectId = (v) => /^[0-9a-fA-F]{24}$/.test(String(v || ''));
 
 const sanitizeText = (value, maxLength = 100) =>
@@ -335,7 +338,13 @@ async function handleV2Prediction(req, res) {
 
   if (!baseResult) {
     const strictQuery = buildCollegeCutoffQuery(input, { includeState: true, includeLocation: true });
-    let docs = filterDocsByCourse(await CollegeCutoff.find(strictQuery).lean(), input.course);
+    let docs = filterDocsByCourse(
+      await CollegeCutoff.find(strictQuery)
+        .select(PREDICT_SELECT_FIELDS)
+        .limit(PREDICT_QUERY_LIMIT)
+        .lean(),
+      input.course
+    );
     let isFallback = false;
     let fallbackReason = null;
 
@@ -385,7 +394,10 @@ async function handleV2Prediction(req, res) {
         docs = filterDocsByCourse(
           await CollegeCutoff.find(
             buildCollegeCutoffQuery(input, { includeState: true, includeLocation: false })
-          ).lean(),
+          )
+            .select(PREDICT_SELECT_FIELDS)
+            .limit(PREDICT_QUERY_LIMIT)
+            .lean(),
           input.course
         );
         if (docs.length) {
@@ -398,7 +410,10 @@ async function handleV2Prediction(req, res) {
         docs = filterDocsByCourse(
           await CollegeCutoff.find(
             buildCollegeCutoffQuery(input, { includeState: false, includeLocation: false })
-          ).lean(),
+          )
+            .select(PREDICT_SELECT_FIELDS)
+            .limit(PREDICT_QUERY_LIMIT)
+            .lean(),
           input.course
         );
         if (docs.length) {

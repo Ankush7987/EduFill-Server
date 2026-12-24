@@ -1031,7 +1031,11 @@ async function processWebhookEvent(req, res) {
         return res.status(200).json({ success: true, duplicate: true });
       }
 
-      if (updated.bookingCollection === 'Custom_Payment_Requests' && updated.bookingId) {
+      if (
+        (updated.bookingCollection === 'CustomPaymentRequest' ||
+          updated.bookingCollection === 'Custom_Payment_Requests') &&
+        updated.bookingId
+      ) {
         await CustomPaymentRequest.updateOne(
           { requestId: updated.bookingId },
           {
@@ -1044,6 +1048,7 @@ async function processWebhookEvent(req, res) {
             },
           }
         ).catch(() => {});
+        return res.status(200).json({ success: true, status: 'paid' });
       } else if (updated.bookingCollection === 'ToolsSubscription') {
         const subConfig = await getOrCreateToolsConfig();
         await activateOrExtendToolsSubscription({
@@ -1120,6 +1125,14 @@ async function processWebhookEvent(req, res) {
 
     if (!failedUpdated) {
       return res.status(200).json({ success: true, duplicate: true });
+    }
+
+    if (
+      failedUpdated.bookingCollection === 'CustomPaymentRequest' ||
+      failedUpdated.bookingCollection === 'Custom_Payment_Requests' ||
+      failedUpdated.bookingCollection === 'ToolsSubscription'
+    ) {
+      return res.status(200).json({ success: true, status: 'failed' });
     }
 
     await syncBookingPaymentState({
