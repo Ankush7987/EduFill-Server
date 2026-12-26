@@ -40,6 +40,12 @@ const {
   STATUS,
   isSpecificInstituteName,
 } = require('../services/liveDispatcher');
+const {
+  getTelegramConfig,
+  sendTelegramMessage,
+  dispatchLiveSearchTelegramAlert,
+  dispatchSlotBookingTelegramAlert,
+} = require('../services/telegramAlertService');
 
 const router = express.Router();
 
@@ -490,6 +496,12 @@ router.post(['/student/request', '/student/live-requests'], firebaseStudentAuth,
     });
 
     const rawRequest = routed || request;
+    setImmediate(() => {
+      dispatchLiveSearchTelegramAlert({
+        ...(typeof rawRequest?.toObject === 'function' ? rawRequest.toObject() : rawRequest),
+        amountPaise,
+      }).catch(() => {});
+    });
     return res.status(201).json({ success: true, request: serializeLiveRequestForStudent(rawRequest) });
   } catch (error) {
     console.error(error);
@@ -767,6 +779,13 @@ router.post('/slots/book', firebaseStudentAuth, studentWriteLimiter, async (req,
     };
 
     const ref = await db.collection('Slot_Bookings').add(docPayload);
+    setImmediate(() => {
+      dispatchSlotBookingTelegramAlert({
+        ...docPayload,
+        docId: ref.id,
+        amountPaise,
+      }).catch(() => {});
+    });
     return res.status(201).json({
       success: true,
       booking: {
@@ -2018,6 +2037,34 @@ router.post('/bridge/firestore-request/:firebaseRequestId', requireInternalKey, 
   } catch (error) {
     return fail(res, 500, 'Firestore bridge failed.', error);
   }
+});
+
+// Admin diagnostics: check/test Telegram Bot alert configuration cleanly
+router.get('/admin/telegram/status', verifyAdminAccess, (_req, res) => {
+  const cfg = getTelegramConfig();
+  return ok(res, {
+    configured: cfg.configured,
+    reason: cfg.reason,
+    chatCount: cfg.chatIds.length,
+  });
+});
+
+router.post('/admin/telegram/test', verifyAdminAccess, async (_req, res) => {
+  const cfg = getTelegramConfig();
+  if (!cfg.configured) {
+    return fail(
+      res,
+      400,
+      `Telegram alerts are not configured (${cfg.reason}). Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in Render.`
+    );
+  }
+  const outcome = await sendTelegramMessage(
+    '✅ <b>Edufills Telegram Alert Connected!</b>\n\nJab bhi koi student <b>Slot Book</b> ya <b>Live Expert Search</b> karega, aapko turant yahin update milega.'
+  );
+  if (!outcome.ok) {
+    return fail(res, 502, outcome.results?.[0]?.description || 'Telegram sendMessage failed.');
+  }
+  return ok(res, { sent: true, results: outcome.results });
 });
 
 module.exports = router;
