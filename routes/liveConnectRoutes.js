@@ -1,8 +1,17 @@
 const crypto = require('node:crypto');
 const express = require('express');
 const mongoose = require('mongoose');
+const multer = require('multer');
 const rateLimit = require('express-rate-limit');
 const admin = require('firebase-admin');
+const {
+  DEFAULT_MAX_BYTES,
+  parseVaultRef,
+  isValidStoredDocumentRef,
+  sanitizeDocKey,
+  buildCloudinaryPrivateDownloadUrl,
+  uploadPrivateDocumentBuffer,
+} = require('../services/vaultStorageService');
 const Exam = require('../models/Exam');
 const LiveAgent = require('../models/LiveAgent');
 const LiveRequest = require('../models/LiveRequest');
@@ -60,11 +69,9 @@ function fail(res, status, message, error = null) {
 }
 
 function hasDocs(docs = {}) {
-  return Object.values(docs || {}).some((v) => {
-    if (!v) return false;
-    if (typeof v === 'string') return /^https:\/\//i.test(v.trim());
-    if (typeof v === 'object') return /^https:\/\//i.test(String(v.url || v.secure_url || '').trim());
-    return false;
+  return Object.entries(docs || {}).some(([k, v]) => {
+    if (!v || String(k).endsWith('Meta')) return false;
+    return isValidStoredDocumentRef(v);
   });
 }
 
@@ -80,21 +87,21 @@ function sanitizeSharedDocuments(rawDocs) {
     const key = String(rawKey || '')
       .replace(/[^a-zA-Z0-9_-]/g, '_')
       .slice(0, 60);
-    if (!key || ['__proto__', 'constructor', 'prototype'].includes(key)) continue;
+    if (!key || ['__proto__', 'constructor', 'prototype'].includes(key) || key.endsWith('Meta')) continue;
 
     if (typeof rawVal === 'string') {
-      const url = sanitizeString(rawVal, 1500);
-      if (/^https:\/\/[^\s<>"]+$/i.test(url)) {
-        clean[key] = url;
+      const refStr = sanitizeString(rawVal, 1500);
+      if (isValidStoredDocumentRef(refStr)) {
+        clean[key] = refStr;
       }
     } else if (rawVal && typeof rawVal === 'object') {
-      const url = sanitizeString(rawVal.url || rawVal.secure_url || rawVal.downloadURL || '', 1500);
-      if (!/^https:\/\/[^\s<>"]+$/i.test(url)) continue;
+      const refStr = sanitizeString(rawVal.ref || rawVal.url || rawVal.secure_url || rawVal.downloadURL || '', 1500);
+      if (!isValidStoredDocumentRef(refStr)) continue;
       const label = sanitizeString(rawVal.label || rawVal.title || key, 80);
       if (label && label !== key) {
-        clean[key] = { label, url, uploadedAt: sanitizeString(rawVal.uploadedAt || new Date().toISOString(), 40) };
+        clean[key] = { label, url: refStr, uploadedAt: sanitizeString(rawVal.uploadedAt || new Date().toISOString(), 40) };
       } else {
-        clean[key] = url;
+        clean[key] = refStr;
       }
     }
   }
@@ -648,6 +655,290 @@ router.post('/student/bookings/:bookingId/share-documents', firebaseStudentAuth,
   } catch (error) {
     console.error('Share documents error:', error.message);
     return fail(res, 500, 'Unable to share documents right now.', error);
+  }
+});
+
+// ===========================
+// PRIVATE VAULT UPLOAD & EXPIRING SIGNED-URL ACCESS
+// ===========================
+const vaultUploadMemory = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: DEFAULT_MAX_BYTES,
+    files: 1,
+    fields: 12,
+    fieldSize: 32 * 1024,
+  },
+});
+
+const vaultUploadLimiter = rateLimit({
+  windowMs: 15 * 60_000,
+  max: Number(process.env.VAULT_UPLOAD_RATE_LIMIT || 40),
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: () => process.env.NODE_ENV === 'test' && process.env.ENABLE_TEST_RATE_LIMIT !== '1',
+  message: { success: false, message: 'Too many document uploads. Please wait a few minutes.' },
+});
+
+const vaultSignedUrlLimiter = rateLimit({
+  windowMs: 60_000,
+  max: Number(process.env.VAULT_SIGNED_URL_LIMIT || 90),
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: () => process.env.NODE_ENV === 'test' && process.env.ENABLE_TEST_RATE_LIMIT !== '1',
+  message: { success: false, message: 'Too many document access requests. Please pause briefly.' },
+});
+
+function buildDocKeyCandidates(docKey = '') {
+  const clean = sanitizeDocKey(docKey);
+  const aliases = {
+    profilePic: 'profilePicUrl',
+    profilePicUrl: 'profilePic',
+    signature: 'signatureUrl',
+    signatureUrl: 'signature',
+    aadharCard: 'aadharUrl',
+    aadharUrl: 'aadharCard',
+    tenthMarkSheet: 'tenthUrl',
+    tenthUrl: 'tenthMarkSheet',
+    twelfthMarkSheet: 'twelfthUrl',
+    twelfthUrl: 'twelfthMarkSheet',
+    domicile: 'domicileUrl',
+    domicileUrl: 'domicile',
+    casteCert: 'casteUrl',
+    casteUrl: 'casteCert',
+  };
+  return Array.from(new Set([clean, docKey, aliases[clean]].filter(Boolean)));
+}
+
+function findStoredDocumentValue(docsMap = {}, docKey = '') {
+  if (!docsMap || typeof docsMap !== 'object') return null;
+  for (const candidate of buildDocKeyCandidates(docKey)) {
+    if (docsMap[candidate] && !String(candidate).endsWith('Meta')) {
+      return docsMap[candidate];
+    }
+  }
+  return null;
+}
+
+function callerIsAssignedAgentForBooking(booking, authObj = {}) {
+  if (!authObj || !authObj.uid) return false;
+  if (String(authObj.uid || '').startsWith('agent_') && authObj.mfaVerified !== true) return false;
+  const empId = sanitizeString(authObj.employeeId || authObj.employee_id || '', 120);
+  const bookingEmpId = sanitizeString(booking?.assignedAgentId || booking?.rawRecord?.assignedAgentId || '', 120);
+  if (empId && bookingEmpId && empId === bookingEmpId) return true;
+  const bookingAgentName = sanitizeString(booking?.assignedAgentName || booking?.rawRecord?.assignedTo || '', 120).toLowerCase();
+  const authName = sanitizeString(authObj.name || '', 120).toLowerCase();
+  if (bookingAgentName && authName && bookingAgentName === authName) return true;
+  return false;
+}
+
+router.post(
+  '/documents/upload',
+  firebaseAuth,
+  vaultUploadLimiter,
+  (req, res, next) => {
+    vaultUploadMemory.single('file')(req, res, (err) => {
+      if (err) {
+        const status = err.code === 'LIMIT_FILE_SIZE' ? 413 : 400;
+        return fail(res, status, err.code === 'LIMIT_FILE_SIZE' ? 'Document must be smaller than 8 MB.' : err.message || 'Invalid upload.');
+      }
+      return next();
+    });
+  },
+  async (req, res) => {
+    try {
+      if (!req.file || !Buffer.isBuffer(req.file.buffer)) {
+        return fail(res, 400, 'Please select a PNG, JPEG, WebP, or PDF file to upload.');
+      }
+
+      const docKey = sanitizeDocKey(req.body?.docKey || 'document');
+      const bookingId = sanitizeString(req.body?.bookingId || '', 160);
+      const bookingCollection = normalizeBookingCollection(req.body?.bookingCollection || '');
+      const saveToVault = String(req.body?.saveToVault || '').toLowerCase() === 'true';
+
+      const fsDb = req.app?.locals?.firestore || (admin.apps?.length ? admin.firestore() : null);
+      let ownerUid = String(req.user.uid);
+      let targetBooking = null;
+
+      if (bookingId) {
+        targetBooking = await findBookingRecord({
+          bookingId,
+          bookingCollection,
+          firestore: fsDb,
+        });
+        if (!targetBooking) {
+          return fail(res, 404, 'Booking not found.');
+        }
+        const callerIsOwner = Boolean(targetBooking.ownerUid && targetBooking.ownerUid === String(req.user.uid));
+        const callerIsAdmin = isAdmin(req.auth);
+        const callerIsAgent = !callerIsOwner && callerIsAssignedAgentForBooking(targetBooking, req.auth);
+
+        if (!callerIsOwner && !callerIsAdmin && !callerIsAgent) {
+          return fail(res, 403, 'Access denied: you are not authorized to upload documents for this booking.');
+        }
+        ownerUid = targetBooking.ownerUid || ownerUid;
+      } else if (req.body?.targetUid && String(req.body.targetUid) !== String(req.user.uid)) {
+        if (!isAdmin(req.auth)) {
+          return fail(res, 403, 'Access denied: cannot upload into another student vault.');
+        }
+        ownerUid = sanitizeString(req.body.targetUid, 120);
+      }
+
+      const uploaded = await uploadPrivateDocumentBuffer({
+        buffer: req.file.buffer,
+        ownerUid,
+        docKey,
+      });
+
+      if (saveToVault && fsDb) {
+        const nowIso = new Date().toISOString();
+        const vaultPatch = {
+          [`documents.${docKey}`]: uploaded.ref,
+          [`documents.${docKey}Meta`]: {
+            ref: uploaded.ref,
+            storageType: uploaded.storageType,
+            publicId: uploaded.publicId,
+            resourceType: uploaded.resourceType,
+            format: uploaded.format,
+            bytes: uploaded.bytes,
+            uploadedAt: uploaded.uploadedAt,
+          },
+          updatedAt: nowIso,
+        };
+        await Promise.allSettled([
+          fsDb.collection('Users').doc(ownerUid).set({ documents: { [docKey]: uploaded.ref, [`${docKey}Meta`]: vaultPatch[`documents.${docKey}Meta`] }, updatedAt: nowIso }, { merge: true }),
+          fsDb.collection('users').doc(ownerUid).set({ documents: { [docKey]: uploaded.ref, [`${docKey}Meta`]: vaultPatch[`documents.${docKey}Meta`] }, updatedAt: nowIso }, { merge: true }),
+        ]);
+      }
+
+      return res.status(201).json({
+        success: true,
+        docKey,
+        url: uploaded.ref,
+        ref: uploaded.ref,
+        storageType: uploaded.storageType,
+        publicId: uploaded.publicId,
+        resourceType: uploaded.resourceType,
+        format: uploaded.format,
+        bytes: uploaded.bytes,
+        uploadedAt: uploaded.uploadedAt,
+      });
+    } catch (error) {
+      const status = Number(error?.status || 500);
+      if (status >= 500) console.error('Private document upload error:', error?.message || error);
+      return fail(res, status, status < 500 ? error.message : 'Unable to upload document privately right now.', error);
+    }
+  }
+);
+
+router.get('/documents/signed-url', firebaseAuth, vaultSignedUrlLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const docKey = sanitizeString(req.query?.docKey || '', 80);
+    const bookingId = sanitizeString(req.query?.bookingId || '', 160);
+    const bookingCollection = normalizeBookingCollection(req.query?.bookingCollection || '');
+    const targetUid = sanitizeString(req.query?.targetUid || '', 120);
+    const attachment = String(req.query?.download || '') === '1' || String(req.query?.download || '') === 'true';
+
+    if (!docKey) {
+      return fail(res, 400, 'docKey query parameter is required.');
+    }
+
+    const fsDb = req.app?.locals?.firestore || (admin.apps?.length ? admin.firestore() : null);
+    let storedRawVal = null;
+
+    if (bookingId) {
+      const booking = await findBookingRecord({
+        bookingId,
+        bookingCollection,
+        firestore: fsDb,
+      });
+      if (!booking) {
+        return fail(res, 404, 'Booking not found.');
+      }
+
+      const callerIsOwner = Boolean(booking.ownerUid && booking.ownerUid === String(req.user.uid));
+      const callerIsAdmin = isAdmin(req.auth);
+      const callerIsAssignedAgent = callerIsAssignedAgentForBooking(booking, req.auth);
+
+      if (!callerIsOwner && !callerIsAdmin && !callerIsAssignedAgent) {
+        return fail(res, 403, 'Access denied: this booking document does not belong to you.');
+      }
+
+      if (callerIsAssignedAgent && !callerIsOwner && !callerIsAdmin) {
+        const raw = booking.rawRecord || {};
+        const explicitlyShared =
+          raw.sharedWithAgent === true ||
+          (raw.sharedWithAgent !== false && hasDocs(raw.documents || raw.vaultDocuments));
+        if (!explicitlyShared) {
+          return fail(res, 403, 'Student has not shared documents on this booking yet.');
+        }
+      }
+
+      const combinedDocs = {
+        ...(booking.rawRecord?.vaultDocuments || {}),
+        ...(booking.rawRecord?.documents || {}),
+      };
+      storedRawVal = findStoredDocumentValue(combinedDocs, docKey);
+    } else {
+      const effectiveUid = targetUid || String(req.user.uid);
+      if (effectiveUid !== String(req.user.uid) && !isAdmin(req.auth)) {
+        return fail(res, 403, 'Access denied: cannot access another student vault.');
+      }
+      if (!fsDb) {
+        return fail(res, 503, 'Document vault store is unavailable.');
+      }
+
+      for (const colName of ['Users', 'users']) {
+        const snap = await fsDb.collection(colName).doc(effectiveUid).get().catch(() => null);
+        if (snap?.exists) {
+          const data = snap.data() || {};
+          storedRawVal = findStoredDocumentValue(data.documents || data.vaultDocuments || {}, docKey);
+          if (storedRawVal) break;
+        }
+      }
+    }
+
+    if (!storedRawVal) {
+      return fail(res, 404, 'Requested document not found on this user or booking.');
+    }
+
+    const parsed = parseVaultRef(storedRawVal);
+    if (!parsed) {
+      return fail(res, 404, 'Document reference is invalid or unavailable.');
+    }
+
+    if (parsed.kind === 'private') {
+      const signed = buildCloudinaryPrivateDownloadUrl({
+        publicId: parsed.publicId,
+        format: parsed.format,
+        resourceType: parsed.resourceType,
+        type: 'private',
+        attachment,
+      });
+      return ok(res, {
+        storage: 'private',
+        url: signed.url,
+        expiresAt: signed.expiresAt,
+        expiresInSeconds: signed.expiresInSeconds,
+        resourceType: parsed.resourceType,
+        format: parsed.format,
+      });
+    }
+
+    // Legacy public URL — ONLY returned after ownership/booking-membership verification above!
+    return ok(res, {
+      storage: 'legacy_public',
+      url: parsed.url,
+      expiresAt: null,
+      expiresInSeconds: null,
+      resourceType: parsed.resourceType || 'image',
+      format: parsed.format || '',
+    });
+  } catch (error) {
+    const status = Number(error?.status || 500);
+    if (status >= 500) console.error('Signed URL error:', error?.message || error);
+    return fail(res, status, status < 500 ? error.message : 'Unable to generate document access link.', error);
   }
 });
 
