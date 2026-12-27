@@ -2,6 +2,7 @@
 
 const express = require('express');
 const rateLimit = require('express-rate-limit');
+const { verifyBase64ImageMagicBytes } = require('../utils/fileSignature');
 
 const router = express.Router();
 
@@ -9,9 +10,20 @@ const BGCLEAR_ENDPOINT = 'https://www.bgclear.ai/api/v1/remove';
 const REMOVEBG_ENDPOINT = 'https://api.remove.bg/v1.0/removebg';
 const MAX_BASE64_LENGTH = 8 * 1024 * 1024; // ~6MB image limit
 
+const bgRemoveBurstLimiter = rateLimit({
+  windowMs: 60_000,
+  max: Number(process.env.BG_REMOVE_BURST_LIMIT_MAX || 8),
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    error: 'Too many rapid background removal requests. Please wait a minute.',
+  },
+});
+
 const bgRemoveLimiter = rateLimit({
   windowMs: 15 * 60_000,
-  max: Number(process.env.BG_REMOVE_RATE_LIMIT_MAX || 30),
+  max: Number(process.env.BG_REMOVE_RATE_LIMIT_MAX || 20),
   standardHeaders: true,
   legacyHeaders: false,
   message: {
@@ -81,7 +93,7 @@ async function callRemoveBgProvider({ apiKey, cleanBase64, cleanHex }) {
 // POST /api/remove-bg
 // Website: returns PNG image bytes
 // Mobile App: call /api/remove-bg?response=json for JSON base64 output
-router.post('/', bgRemoveLimiter, async (req, res) => {
+router.post('/', bgRemoveBurstLimiter, bgRemoveLimiter, async (req, res) => {
   try {
     const bgClearKey = String(process.env.BGCLEAR_API_KEY || '').trim();
     const removeBgKey = String(process.env.REMOVE_BG_API_KEY || '').trim();
@@ -116,6 +128,14 @@ router.post('/', bgRemoveLimiter, async (req, res) => {
       return res.status(400).json({
         success: false,
         error: 'Valid base64 image data is required.',
+      });
+    }
+
+    const magicCheck = verifyBase64ImageMagicBytes(cleanBase64);
+    if (!magicCheck.valid) {
+      return res.status(400).json({
+        success: false,
+        error: magicCheck.reason,
       });
     }
 

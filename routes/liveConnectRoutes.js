@@ -209,20 +209,20 @@ router.get('/health', (req, res) => ok(res, { message: 'Edufills Live API is wor
 
 const agentLoginLimiter = rateLimit({
   windowMs: 15 * 60_000,
-  max: Number(process.env.AGENT_LOGIN_RATE_LIMIT || 20),
+  max: Number(process.env.AGENT_LOGIN_RATE_LIMIT || 10),
   standardHeaders: true,
   legacyHeaders: false,
-  skip: () => process.env.NODE_ENV === 'test',
+  skip: () => process.env.NODE_ENV === 'test' && process.env.ENABLE_TEST_RATE_LIMIT !== '1',
   skipSuccessfulRequests: true,
   message: { success: false, message: 'Too many failed agent login attempts. Please wait a few minutes.' },
 });
 
 const agentOtpLimiter = rateLimit({
   windowMs: 10 * 60_000,
-  max: Number(process.env.AGENT_OTP_RATE_LIMIT || 30),
+  max: Number(process.env.AGENT_OTP_RATE_LIMIT || 12),
   standardHeaders: true,
   legacyHeaders: false,
-  skip: () => process.env.NODE_ENV === 'test',
+  skip: () => process.env.NODE_ENV === 'test' && process.env.ENABLE_TEST_RATE_LIMIT !== '1',
   message: { success: false, message: 'Too many OTP requests. Please wait a few minutes.' },
 });
 
@@ -231,11 +231,17 @@ const OTP_TTL_MS = 5 * 60_000;
 const OTP_RESEND_COOLDOWN_MS = 30_000;
 
 function getOtpHmacSecret() {
-  return (
+  const secret =
+    process.env.AGENT_OTP_SECRET ||
     process.env.JWT_SECRET ||
     process.env.INTERNAL_API_KEY ||
-    crypto.createHash('sha256').update(String(process.env.MONGO_URI || 'edufills-dev-otp-secret')).digest('hex')
-  );
+    (process.env.NODE_ENV === 'production' ? '' : 'edufills-dev-otp-secret');
+  if (!secret) {
+    const err = new Error('Server Agent OTP signing secret is not configured.');
+    err.status = 503;
+    throw err;
+  }
+  return secret;
 }
 
 function hashAgentOtp(challengeId, otp) {

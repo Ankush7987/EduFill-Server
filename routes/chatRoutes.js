@@ -5,8 +5,16 @@ const rateLimit = require('express-rate-limit');
 
 const router = express.Router();
 
+const chatBurstLimiter = rateLimit({
+  windowMs: 60_000,
+  max: Number(process.env.CHAT_BURST_LIMIT_MAX || 8),
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: 'Too many chat messages per minute. Please slow down.' },
+});
+
 const chatLimiter = rateLimit({
-  windowMs: 10 * 60_000,
+  windowMs: 15 * 60_000,
   max: Number(process.env.CHAT_RATE_LIMIT_MAX || 25),
   standardHeaders: true,
   legacyHeaders: false,
@@ -38,7 +46,7 @@ const sanitizeText = (val, maxLen = 1000) =>
     .trim()
     .slice(0, maxLen);
 
-router.post('/', chatLimiter, async (req, res) => {
+router.post('/', chatBurstLimiter, chatLimiter, async (req, res) => {
   try {
     const apiKey = String(process.env.GEMINI_API_KEY || '').trim();
     if (!apiKey) {

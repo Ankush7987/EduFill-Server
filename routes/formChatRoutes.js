@@ -9,6 +9,7 @@ const FormChatSession = require('../models/FormChatSession');
 const { requireUserAuth, isAdmin, isAgent } = require('../middleware/firebaseAuth');
 const { findBookingRecord } = require('../services/bookingLookupService');
 const { encryptSensitiveText, decryptSensitiveText } = require('../utils/otpCrypto');
+const { verifyImageDataUrlMagicBytes } = require('../utils/fileSignature');
 
 const router = express.Router();
 const chatEvents = new EventEmitter();
@@ -478,6 +479,13 @@ router.post('/:bookingId/message', chatWriteLimiter, async (req, res) => {
         return res.status(400).json({
           success: false,
           message: 'Please attach a valid compressed JPG, PNG, or WebP screenshot (under 750 KB).',
+        });
+      }
+      const sigCheck = verifyImageDataUrlMagicBytes(rawImg);
+      if (!sigCheck.valid) {
+        return res.status(400).json({
+          success: false,
+          message: sigCheck.reason,
         });
       }
       newMsg.imageDataUrl = rawImg;

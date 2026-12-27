@@ -14,6 +14,7 @@ const {
   parseCollegePdfBuffer,
   planDatabaseDeduplication,
 } = require('../utils/mccPdfParser');
+const { isPdfBuffer } = require('../utils/fileSignature');
 
 const IS_PROD = process.env.NODE_ENV === 'production';
 const isObjectId = (v) => /^[0-9a-fA-F]{24}$/.test(String(v || ''));
@@ -206,6 +207,13 @@ exports.uploadPdfPreview = async (req, res) => {
 
     const exam = sanitizeStr(req.body?.exam || 'NEET', 40) || 'NEET';
     let dataBuffer = await fs.promises.readFile(filePath);
+    if (!isPdfBuffer(dataBuffer)) {
+      dataBuffer = null;
+      return res.status(400).json({
+        success: false,
+        error: 'Uploaded file is not a valid PDF document (invalid %PDF signature).',
+      });
+    }
     const parsed = await parseCollegePdfBuffer(dataBuffer, { exam });
     dataBuffer = null;
 
@@ -335,6 +343,10 @@ exports.uploadAndParsePDF = async (req, res) => {
     if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
 
     let dataBuffer = await fs.promises.readFile(filePath);
+    if (!isPdfBuffer(dataBuffer)) {
+      dataBuffer = null;
+      return res.status(400).json({ error: 'Uploaded file is not a valid PDF document (invalid %PDF signature).' });
+    }
     const parsed = await parseCollegePdfBuffer(dataBuffer, { exam: 'NEET' });
     dataBuffer = null;
 
