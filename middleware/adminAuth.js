@@ -20,36 +20,16 @@ function readBearerToken(req) {
   return header.startsWith('Bearer ') ? header.slice(7).trim() : '';
 }
 
-function timingSafeMatch(a, b) {
-  if (!a || !b) return false;
-  const strA = String(a);
-  const strB = String(b);
-  const bufB = Buffer.from(strB);
-  const paddedA = Buffer.alloc(bufB.length);
-  Buffer.from(strA).copy(paddedA);
-  const lenMatch = strA.length === strB.length;
-  const valMatch = crypto.timingSafeEqual(paddedA, bufB);
-  return lenMatch && valMatch;
-}
-
 /**
  * Core admin verifier:
- * 1) Optional static ADMIN_PANEL_TOKEN / BLOG_ADMIN_TOKEN Bearer token (constant-time match), OR
- * 2) Firebase ID Token (revocation-checked, email-verified) with admin claim / allowlist / Firestore role.
+ * Verifies a revocation-checked, email-verified Firebase Admin ID Token
+ * with verified admin custom claim or allowlisted admin email.
+ * Static bearer tokens and client-writable Users/{uid}.role fields are rejected.
  */
 async function verifyAdminCore(req, res, next) {
   const token = readBearerToken(req);
   if (!token) {
     return res.status(401).json({ success: false, message: 'Admin authentication token required.' });
-  }
-
-  const staticAdminToken = String(
-    process.env.ADMIN_PANEL_TOKEN || process.env.BLOG_ADMIN_TOKEN || ''
-  ).trim();
-
-  if (staticAdminToken && timingSafeMatch(token, staticAdminToken)) {
-    req.adminUser = { uid: 'static-admin-token', role: 'admin' };
-    return next();
   }
 
   if (!admin.apps?.length) {
@@ -66,24 +46,7 @@ async function verifyAdminCore(req, res, next) {
       email && decoded.email_verified === true && ADMIN_EMAILS.has(email)
     );
 
-    if (isAdmin(decoded) || emailVerifiedAllowlisted) {
-      req.auth = decoded;
-      req.user = decoded;
-      req.adminUser = decoded;
-      return next();
-    }
-
-    const db = req.app?.locals?.firestore || admin.firestore();
-    const [webUserDoc, appUserDoc] = await Promise.all([
-      db.collection('Users').doc(decoded.uid).get().catch(() => null),
-      db.collection('users').doc(decoded.uid).get().catch(() => null),
-    ]);
-
-    const isRoleAdmin =
-      (webUserDoc?.exists && String(webUserDoc.data()?.role || '').toLowerCase() === 'admin') ||
-      (appUserDoc?.exists && String(appUserDoc.data()?.role || '').toLowerCase() === 'admin');
-
-    if (!isRoleAdmin) {
+    if (!isAdmin(decoded) && !emailVerifiedAllowlisted) {
       return res.status(403).json({ success: false, message: 'Administrator privileges required.' });
     }
 

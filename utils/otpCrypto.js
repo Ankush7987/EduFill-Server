@@ -9,7 +9,13 @@ function getEncryptionKey() {
     process.env.FORM_CHAT_ENCRYPTION_KEY ||
     process.env.INTERNAL_API_KEY ||
     process.env.RAZORPAY_KEY_SECRET ||
-    EPHEMERAL_FALLBACK;
+    (process.env.NODE_ENV === 'production' ? '' : EPHEMERAL_FALLBACK);
+
+  if (!material) {
+    const err = new Error('Server OTP encryption key is not configured.');
+    err.status = 503;
+    throw err;
+  }
   return crypto.createHash('sha256').update(`edufills_form_chat:${material}`).digest();
 }
 

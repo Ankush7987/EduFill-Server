@@ -27,40 +27,18 @@ async function hydrateFirestoreRoles(decoded = {}) {
     process.env.NODE_ENV === 'test' ||
     !decoded?.uid ||
     !admin.apps?.length ||
-    (isAdmin(decoded) && isAgent(decoded))
+    isAgent(decoded)
   ) {
     return decoded;
   }
 
   try {
     const db = admin.firestore();
-    const uid = String(decoded.uid);
     const email = String(decoded.email || '').trim().toLowerCase();
 
-    const [webUserDoc, appUserDoc] = await Promise.all([
-      db.collection('Users').doc(uid).get().catch(() => null),
-      db.collection('users').doc(uid).get().catch(() => null),
-    ]);
-
-    const roleValues = [
-      webUserDoc?.exists ? webUserDoc.data()?.role : '',
-      appUserDoc?.exists ? appUserDoc.data()?.role : '',
-    ]
-      .map((r) => String(r || '').trim().toLowerCase())
-      .filter(Boolean);
-
-    if (roleValues.includes('admin')) {
-      decoded.admin = true;
-      decoded.agent = true;
-      return decoded;
-    }
-
-    if (roleValues.some((r) => ['agent', 'staff', 'expert'].includes(r))) {
-      decoded.agent = true;
-      return decoded;
-    }
-
-    if (email && decoded.email_verified === true && !isAgent(decoded)) {
+    // Admin access comes ONLY from verified Firebase custom claims or verified allowlisted emails.
+    // Agent access may also be backed by an admin-managed active record in Employees.
+    if (email && decoded.email_verified === true) {
       const empSnap = await db
         .collection('Employees')
         .where('email', '==', email)
