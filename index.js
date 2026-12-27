@@ -592,6 +592,7 @@ app.use('/api/remove-bg',     lazyRoute('./routes/bgRemoveRoutes'));
 app.use('/api/chat',          lazyRoute('./routes/chatRoutes'));
 app.use('/api/payments',      lazyRoute('./routes/paymentRoutes'));
 app.use('/api/tools-subscription', lazyRoute('./routes/toolsSubscriptionRoutes'));
+app.use('/api/mock-tests',    lazyRoute('./routes/mockTestRoutes'));
 
 // ── Sitemap ───────────────────────────────────────────────────────────────────
 app.get('/sitemap.xml', publicHeavyLimiter, async (req, res) => {
@@ -662,24 +663,21 @@ app.get('/robots.txt', (req, res) => {
       'User-agent: *',
       'Allow: /',
       '',
-      '# Block admin/private/transactional paths',
-      'Disallow: /admin',
-      'Disallow: /admin/',
-      'Disallow: /agent',
-      'Disallow: /admin-secret-panel',
+      '# Block backend API endpoints only; private HTML routes use X-Robots-Tag / meta noindex',
       'Disallow: /api/',
-      'Disallow: /forms/',
-      'Disallow: /pay/',
-      'Disallow: /delete-account',
       '',
       'User-agent: OAI-SearchBot',
       'Allow: /',
+      'Disallow: /api/',
       'User-agent: GPTBot',
       'Allow: /',
+      'Disallow: /api/',
       'User-agent: ClaudeBot',
       'Allow: /',
+      'Disallow: /api/',
       'User-agent: PerplexityBot',
       'Allow: /',
+      'Disallow: /api/',
       'User-agent: Google-Extended',
       'Allow: /',
       '',
