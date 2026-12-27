@@ -16,6 +16,8 @@ const agentsStore = [];
 const requestsStore = [];
 const offersStore = [];
 const eventsStore = [];
+const otpStore = [];
+let lastSentOtp = '';
 const examsStore = [
   {
     _id: '65f000000000000000000001',
@@ -247,6 +249,7 @@ const LiveRequestMock = makeArrayStoreModel(requestsStore, () => ({
 
 const LiveOfferMock = makeArrayStoreModel(offersStore, () => ({}));
 const LiveRequestEventMock = makeArrayStoreModel(eventsStore, () => ({}));
+const AgentLoginOtpMock = makeArrayStoreModel(otpStore, () => ({}));
 
 function makeFirestoreCol(map) {
   function makeQuery(filters = []) {
@@ -369,6 +372,18 @@ require.cache[require.resolve(path.join(backendDir, 'models/LiveAgent.js'))] = {
 require.cache[require.resolve(path.join(backendDir, 'models/LiveRequest.js'))] = { loaded: true, exports: LiveRequestMock };
 require.cache[require.resolve(path.join(backendDir, 'models/LiveOffer.js'))] = { loaded: true, exports: LiveOfferMock };
 require.cache[require.resolve(path.join(backendDir, 'models/LiveRequestEvent.js'))] = { loaded: true, exports: LiveRequestEventMock };
+require.cache[require.resolve(path.join(backendDir, 'models/AgentLoginOtp.js'))] = { loaded: true, exports: AgentLoginOtpMock };
+require.cache[require.resolve(path.join(backendDir, 'utils/mailer.js'))] = {
+  loaded: true,
+  exports: {
+    async sendTransactionalEmail({ subject = '', html = '' }) {
+      const m = String(subject).match(/(\d{6})/) || String(html).match(/(\d{6})/);
+      if (m) lastSentOtp = m[1];
+      return { messageId: 'mock-msg-id' };
+    },
+    formatErrorDetail: (err) => err?.message || 'mail error',
+  },
+};
 require.cache[require.resolve(path.join(backendDir, 'models/Exam.js'))] = { loaded: true, exports: ExamMock };
 require.cache[require.resolve(path.join(backendDir, 'models/PaymentConfig.js'))] = { loaded: true, exports: PaymentConfigMock };
 require.cache[require.resolve('firebase-admin', { paths: [backendDir] })] = { loaded: true, exports: firebaseAdminMock };
@@ -431,17 +446,28 @@ async function runTests() {
     assert.equal(badLoginRes.status, 401);
     console.log('PASS | Wrong agent PIN rejected (HTTP 401)');
 
-    // 4. Valid agent login mints Firebase custom token & syncs LiveAgent
+    // 4. Valid agent login -> Email OTP challenge -> Verify OTP -> mints Firebase custom token
     const goodLoginRes = await fetch(`${baseUrl}/agent/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: 'Riya Expert', pin: '4321' }),
+      body: JSON.stringify({ name: 'Riya Expert', email: 'riya@edufills.test', pin: '4321' }),
     });
     const goodLoginJson = await goodLoginRes.json();
     assert.equal(goodLoginRes.status, 200);
-    assert.ok(goodLoginJson.customToken.startsWith('custom-agent_emp-doc-1'));
-    const agentToken = goodLoginJson.customToken;
-    console.log('PASS | Valid agent login minted Firebase Custom Token with agent claims');
+    assert.equal(goodLoginJson.otpRequired, true);
+    assert.ok(goodLoginJson.challengeId);
+    assert.ok(/^\d{6}$/.test(lastSentOtp));
+
+    const verifyOtpRes = await fetch(`${baseUrl}/agent/verify-otp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ challengeId: goodLoginJson.challengeId, otp: lastSentOtp }),
+    });
+    const verifyOtpJson = await verifyOtpRes.json();
+    assert.equal(verifyOtpRes.status, 200);
+    assert.ok(verifyOtpJson.customToken.startsWith('custom-agent_emp-doc-1'));
+    const agentToken = verifyOtpJson.customToken;
+    console.log('PASS | Valid agent login + 2FA Email OTP minted Firebase Custom Token with mfaVerified claim');
 
     // 5. Agent toggles Go Live -> automatically receives waiting student offer
     const liveRes = await fetch(`${baseUrl}/agent/emp-doc-1/live`, {

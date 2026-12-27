@@ -6,7 +6,6 @@ const path = require('node:path');
 const express = require('express');
 
 process.env.NODE_ENV = 'test';
-process.env.ADMIN_PANEL_TOKEN = 'super-secure-admin-token-value-123456';
 
 const backendDir = path.resolve(__dirname, '..');
 
@@ -166,7 +165,7 @@ async function run() {
     assert.equal(unauthAdmin.status, 401);
 
     const wrongStatic = await fetch(`${base}/admin-check`, {
-      headers: { Authorization: 'Bearer wrong-token' },
+      headers: { Authorization: 'Bearer super-secure-admin-token-value-123456' },
     });
     assert.equal(wrongStatic.status, 401);
 
@@ -184,11 +183,6 @@ async function run() {
       headers: { Authorization: 'Bearer verified-admin-email' },
     });
     assert.equal(realFirebaseAdmin.status, 200);
-
-    const validStaticAdmin = await fetch(`${base}/admin-check`, {
-      headers: { Authorization: `Bearer ${process.env.ADMIN_PANEL_TOKEN}` },
-    });
-    assert.equal(validStaticAdmin.status, 200);
 
     // Verify blogs, notifications, colleges block student tokens
     const blogAdminStu = await fetch(`${base}/api/blogs/admin`, {
