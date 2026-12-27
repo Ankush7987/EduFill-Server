@@ -1,0 +1,40 @@
+name: Security & Firestore Rules Tests
+
+on:
+  push:
+    branches: [main, feat/seo-perf-security-hardening]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend-security-and-rules:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: package-lock.json
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Install backend dependencies
+        run: npm ci
+
+      - name: Install Firebase CLI & rules-unit-testing (CI only)
+        run: |
+          npm install --no-save @firebase/rules-unit-testing
+          npm install -g firebase-tools
+
+      - name: Run full backend security & API test suite
+        run: npm test
+
+      - name: Run Firestore Security Rules tests against local Emulator
+        env:
+          REQUIRE_FIRESTORE_EMULATOR: '1'
+        run: firebase emulators:exec --only firestore --project edufills-rules-test "node tests/firestoreRules.emulator.test.js"

@@ -32,7 +32,15 @@ async function run() {
   const { initializeTestEnvironment, assertFails, assertSucceeds } = rulesUnitTesting;
   const { doc, getDoc, setDoc, updateDoc } = require('firebase/firestore');
 
-  const rules = fs.readFileSync(path.resolve(__dirname, '../../firestore.rules'), 'utf8');
+  const candidateRulePaths = [
+    path.resolve(__dirname, '../firestore.rules'),
+    path.resolve(__dirname, '../../firestore.rules'),
+  ];
+  const rulesPath = candidateRulePaths.find((p) => fs.existsSync(p));
+  if (!rulesPath) {
+    throw new Error(`Could not locate firestore.rules in: ${candidateRulePaths.join(', ')}`);
+  }
+  const rules = fs.readFileSync(rulesPath, 'utf8');
   const testEnv = await initializeTestEnvironment({
     projectId: 'edufills-rules-test',
     firestore: { rules },

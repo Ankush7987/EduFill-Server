@@ -38,3 +38,4 @@ config/serviceAccountKey.json.json
 *.pem
 *.key
 *.jks
+backups/

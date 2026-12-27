@@ -1,0 +1,256 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && (
+        request.auth.token.email_verified == true ||
+        request.auth.token.firebase.sign_in_provider != 'password'
+      );
+    }
+
+    // Admin access comes ONLY from verified Firebase custom claims or verified admin emails.
+    // Never read Users/{uid}.role because clients can write their own profile doc.
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.admin == true ||
+        request.auth.token.role == 'admin' ||
+        request.auth.token.email in [
+          'admin@edufill.com',
+          'officialankush84ya@gmail.com',
+          'ankushchaurasiya8@gmail.com'
+        ]
+      );
+    }
+
+    // Staff / Form-filling agents must authenticate via Firebase Auth with custom claims.
+    function isStaff() {
+      return isAdmin() || (
+        isVerifiedUser() && (
+          request.auth.token.staff == true ||
+          request.auth.token.agent == true ||
+          request.auth.token.role in ['staff', 'agent', 'expert']
+        )
+      );
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isBookingOwner() {
+      return isVerifiedUser() && (
+        resource.data.userId == request.auth.uid ||
+        resource.data.uid == request.auth.uid ||
+        resource.data.firebaseUserId == request.auth.uid
+      );
+    }
+
+    function isCreatingOwnBooking() {
+      return isVerifiedUser() && (
+        request.resource.data.userId == request.auth.uid ||
+        request.resource.data.uid == request.auth.uid
+      ) && (
+        !('paymentStatus' in request.resource.data) ||
+        request.resource.data.paymentStatus in ['Due', 'Pending', 'Not Required']
+      );
+    }
+
+    function canStudentUpdateBookingDocs() {
+      return isBookingOwner() &&
+        request.resource.data.userId == resource.data.userId &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['documents', 'vaultDocuments', 'documentMode']);
+    }
+
+    // ------------------------------------------------------------------
+    // 1. PUBLIC READ-ONLY APP / WEBSITE CATALOG & SETTINGS (Non-PII)
+    // ------------------------------------------------------------------
+    match /home_banners/{bannerId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    match /notifications/{notifId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    match /MockTests/{testId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    match /PlatformSettings/{docId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    match /Settings/{docId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // ------------------------------------------------------------------
+    // 2. USER PROFILES (Owner + Staff + Admin only; block role escalation)
+    // ------------------------------------------------------------------
+    match /Users/{userId} {
+      allow read: if isAdmin() || isStaff() || isOwner(userId);
+      allow create: if isAdmin() || (
+        isSignedIn() &&
+        request.auth.uid == userId &&
+        (!('role' in request.resource.data) || request.resource.data.role == 'student') &&
+        !('admin' in request.resource.data) &&
+        !('staff' in request.resource.data) &&
+        !('agent' in request.resource.data)
+      );
+      allow update: if isAdmin() || (
+        isOwner(userId) &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+          'role', 'admin', 'staff', 'agent', 'uid'
+        ])
+      );
+      allow delete: if isAdmin() || isOwner(userId);
+    }
+
+    match /users/{userId} {
+      allow read: if isAdmin() || isStaff() || isOwner(userId);
+      allow create: if isAdmin() || (
+        isSignedIn() &&
+        request.auth.uid == userId &&
+        (!('role' in request.resource.data) || request.resource.data.role == 'student') &&
+        !('admin' in request.resource.data) &&
+        !('staff' in request.resource.data) &&
+        !('agent' in request.resource.data)
+      );
+      allow update: if isAdmin() || (
+        isOwner(userId) &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+          'role', 'admin', 'staff', 'agent', 'uid'
+        ])
+      );
+      allow delete: if isAdmin() || isOwner(userId);
+    }
+
+    // ------------------------------------------------------------------
+    // 3. PUSH NOTIFICATION TOKENS (Owner + Admin only)
+    // ------------------------------------------------------------------
+    match /push_tokens/{userId} {
+      allow read: if isAdmin() || isOwner(userId);
+      allow create, update: if isAdmin() || (isSignedIn() && request.auth.uid == userId);
+      allow delete: if isAdmin() || isOwner(userId);
+    }
+
+    // ------------------------------------------------------------------
+    // 4. STUDENT APPLICATIONS & LIVE FORM REQUESTS (Owner + Staff + Admin)
+    // ------------------------------------------------------------------
+    match /Live_Form_Requests/{docId} {
+      allow read: if isAdmin() || isStaff() || isBookingOwner();
+      allow create: if isAdmin() || isCreatingOwnBooking();
+      allow update: if isAdmin() || isStaff() || (
+        isBookingOwner() &&
+        request.resource.data.userId == resource.data.userId &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'documents', 'vaultDocuments', 'documentMode', 'status', 'cancelledAt'
+        ]) &&
+        (!('status' in request.resource.data.diff(resource.data).affectedKeys()) || request.resource.data.status == 'Cancelled')
+      );
+      allow delete: if isAdmin();
+    }
+
+    match /Applications/{docId} {
+      allow read: if isAdmin() || isStaff() || isBookingOwner();
+      allow create: if isAdmin() || isCreatingOwnBooking();
+      allow update: if isAdmin() || isStaff() || canStudentUpdateBookingDocs();
+      allow delete: if isAdmin();
+    }
+
+    // ------------------------------------------------------------------
+    // 5. FORM BOOKINGS & SLOT BOOKINGS (Owner + Staff + Admin only)
+    //    No unauthenticated student list/query allowed.
+    // ------------------------------------------------------------------
+    match /Ribosome_Students/{docId} {
+      allow read: if isAdmin() || isStaff() || isBookingOwner();
+      allow create: if isAdmin() || isStaff() || isCreatingOwnBooking();
+      allow update: if isAdmin() || isStaff() || canStudentUpdateBookingDocs();
+      allow delete: if isAdmin();
+    }
+
+    match /Unacademy_Students/{docId} {
+      allow read: if isAdmin() || isStaff() || isBookingOwner();
+      allow create: if isAdmin() || isStaff() || isCreatingOwnBooking();
+      allow update: if isAdmin() || isStaff() || canStudentUpdateBookingDocs();
+      allow delete: if isAdmin();
+    }
+
+    match /Other_Students/{docId} {
+      allow read: if isAdmin() || isStaff() || isBookingOwner();
+      allow create: if isAdmin() || isStaff() || isCreatingOwnBooking();
+      allow update: if isAdmin() || isStaff() || canStudentUpdateBookingDocs();
+      allow delete: if isAdmin();
+    }
+
+    match /Slot_Bookings/{docId} {
+      allow read: if isAdmin() || isStaff() || isBookingOwner();
+      allow create: if isAdmin() || isStaff() || isCreatingOwnBooking();
+      allow update: if isAdmin() || isStaff();
+      allow delete: if isAdmin();
+    }
+
+    // ------------------------------------------------------------------
+    // 6. STAFF / EMPLOYEES (Locked: never public read or write)
+    // ------------------------------------------------------------------
+    match /Employees/{empId} {
+      allow read: if isAdmin() || isStaff();
+      allow write: if isAdmin();
+    }
+
+    // ------------------------------------------------------------------
+    // 7. PUBLIC INTAKE FORMS (Visitors can submit only; only Admin reads)
+    // ------------------------------------------------------------------
+    match /Predictor_Requests/{docId} {
+      allow create: if true;
+      allow read, update, delete: if isAdmin();
+    }
+
+    match /Camp_Requests/{docId} {
+      allow create: if true;
+      allow read, update, delete: if isAdmin();
+    }
+
+    match /Missing_Requests/{docId} {
+      allow create: if true;
+      allow read, update, delete: if isAdmin();
+    }
+
+    match /Counselling_Requests/{docId} {
+      allow create: if true;
+      allow read, update, delete: if isAdmin();
+    }
+
+    match /Counselling_Leads/{docId} {
+      allow create: if true;
+      allow read, update, delete: if isAdmin();
+    }
+
+    match /EduFill_Feedback/{docId} {
+      allow create: if true;
+      allow read, update, delete: if isAdmin();
+    }
+
+    match /Newsletter_Subscribers/{docId} {
+      allow create: if true;
+      allow read, update, delete: if isAdmin();
+    }
+
+    // ------------------------------------------------------------------
+    // 8. DEFAULT DENY (Everything else blocked unless explicitly allowed)
+    // ------------------------------------------------------------------
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
