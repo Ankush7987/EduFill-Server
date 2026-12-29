@@ -578,6 +578,11 @@ app.get('/api/health', (req, res) => {
 });
 
 // ── API routes (lazy-loaded) ──────────────────
+// Prevent raw JSON endpoints from appearing in SERPs while still permitting XHR rendering
+app.use('/api', (_req, res, next) => {
+  res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+  next();
+});
 app.use('/api/colleges',      lazyRoute('./routes/collegeRoutes'));
 app.use('/api/blogs',         lazyRoute('./routes/blogRoutes'));
 app.use('/api/exams',         lazyRoute('./routes/examRoutes'));
@@ -662,21 +667,47 @@ app.get('/robots.txt', (req, res) => {
     [
       'User-agent: *',
       'Allow: /',
-      '',
-      '# Block backend API endpoints only; private HTML routes use X-Robots-Tag / meta noindex',
+      '# Allow public read-only catalog APIs needed by Googlebot/AI JS rendering',
+      'Allow: /api/exams',
+      'Allow: /api/results',
+      'Allow: /api/blogs',
+      'Allow: /api/mock-tests',
+      'Allow: /api/colleges',
+      'Disallow: /api/admin',
+      'Disallow: /api/exams/admin',
       'Disallow: /api/',
       '',
       'User-agent: OAI-SearchBot',
       'Allow: /',
+      'Allow: /api/exams',
+      'Allow: /api/results',
+      'Allow: /api/blogs',
+      'Allow: /api/mock-tests',
+      'Allow: /api/colleges',
       'Disallow: /api/',
       'User-agent: GPTBot',
       'Allow: /',
+      'Allow: /api/exams',
+      'Allow: /api/results',
+      'Allow: /api/blogs',
+      'Allow: /api/mock-tests',
+      'Allow: /api/colleges',
       'Disallow: /api/',
       'User-agent: ClaudeBot',
       'Allow: /',
+      'Allow: /api/exams',
+      'Allow: /api/results',
+      'Allow: /api/blogs',
+      'Allow: /api/mock-tests',
+      'Allow: /api/colleges',
       'Disallow: /api/',
       'User-agent: PerplexityBot',
       'Allow: /',
+      'Allow: /api/exams',
+      'Allow: /api/results',
+      'Allow: /api/blogs',
+      'Allow: /api/mock-tests',
+      'Allow: /api/colleges',
       'Disallow: /api/',
       'User-agent: Google-Extended',
       'Allow: /',
