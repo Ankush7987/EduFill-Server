@@ -20,7 +20,7 @@ const PaymentConfig = require('../models/PaymentConfig');
 const AgentLoginOtp = require('../models/AgentLoginOtp');
 const firebaseStudentAuth = require('../middleware/firebaseStudentAuth');
 const { isDisposableEmailSync } = require('../utils/emailValidator');
-const { sendTransactionalEmail, formatErrorDetail } = require('../utils/mailer');
+const { sendTransactionalEmail, formatErrorDetail, getEmailTransportDiagnostics } = require('../utils/mailer');
 const {
   resolveServerAmountPaise,
   normalizeCategoryLabel,
@@ -268,8 +268,18 @@ function maskEmailAddress(email = '') {
   return `${visible}${'*'.repeat(Math.max(2, Math.min(5, local.length - visible.length)))}@${domain}`;
 }
 
+function escapeHtmlText(value = '') {
+  return String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 async function sendAgentOtpEmail({ to, agentName, otp }) {
   const safeName = sanitizeString(agentName || 'Agent', 80);
+  const safeHtmlName = escapeHtmlText(safeName);
   const subject = `Edufills Agent Login OTP: ${otp}`;
   const text = [
     `Hello ${safeName},`,
@@ -282,14 +292,14 @@ async function sendAgentOtpEmail({ to, agentName, otp }) {
   const html = `
     <div style="font-family:Arial,sans-serif;max-width:480px;margin:0 auto;padding:24px;border:1px solid #e2e8f0;border-radius:16px;background:#ffffff;">
       <h2 style="margin:0 0 8px;color:#0f172a;font-size:20px;">Edufills Agent Security Verification</h2>
-      <p style="margin:0 0 18px;color:#475569;font-size:14px;">Hello <strong>${safeName}</strong>, use this 6-digit OTP to complete your Agent Terminal sign-in:</p>
+      <p style="margin:0 0 18px;color:#475569;font-size:14px;">Hello <strong>${safeHtmlName}</strong>, use this 6-digit OTP to complete your Agent Terminal sign-in:</p>
       <div style="text-align:center;padding:16px;background:#ecfdf5;border:1px solid #a7f3d0;border-radius:12px;margin-bottom:18px;">
         <span style="font-size:30px;font-weight:800;letter-spacing:8px;color:#065f46;">${otp}</span>
       </div>
       <p style="margin:0;color:#64748b;font-size:12px;">Valid for 5 minutes • Do not share this code with anyone.</p>
     </div>
   `;
-  await sendTransactionalEmail({ to, subject, text, html });
+  return sendTransactionalEmail({ to, subject, text, html });
 }
 
 function sanitizeString(value, maxLength = 500) {
@@ -1405,6 +1415,39 @@ router.patch('/admin/employees/:id', verifyAdminAccess, async (req, res) => {
   }
 });
 
+// Admin non-secret email transport diagnostics & live test-email endpoint
+router.get('/admin/email-status', verifyAdminAccess, (req, res) => {
+  const diag =
+    typeof getEmailTransportDiagnostics === 'function'
+      ? getEmailTransportDiagnostics()
+      : { configured: false, providers: [], senderHint: '' };
+  return ok(res, diag);
+});
+
+router.post('/admin/test-email', verifyAdminAccess, async (req, res) => {
+  try {
+    const rawTarget = sanitizeString(req.body?.to || req.auth?.email || '', 160).toLowerCase();
+    if (!rawTarget || !EMAIL_RE.test(rawTarget)) {
+      return fail(res, 400, 'Please provide a valid recipient email address.');
+    }
+    const result = await sendTransactionalEmail({
+      to: rawTarget,
+      subject: 'Edufills Agent OTP Email Test',
+      text: `This is a test email from Edufills Backend (${new Date().toISOString()}). Your Agent Panel OTP email delivery is working!`,
+      html: `<div style="font-family:Arial,sans-serif;padding:20px;border:1px solid #e2e8f0;border-radius:12px;"><h3 style="margin:0 0 8px;color:#065f46;">Edufills Email Test Successful</h3><p style="margin:0;color:#475569;font-size:14px;">Your Agent Panel OTP email transport is working properly (${new Date().toISOString()}).</p></div>`,
+    });
+    return ok(res, {
+      to: rawTarget,
+      provider: result?.provider || 'configured',
+      message: `Test email sent successfully to ${rawTarget}.`,
+    });
+  } catch (mailErr) {
+    const detail = formatErrorDetail(mailErr);
+    const status = mailErr?.code === 'EMAIL_SERVICE_UNCONFIGURED' ? 503 : 502;
+    return fail(res, status, detail || 'Unable to send test email right now.');
+  }
+});
+
 async function issueAgentAuthSession(db, matchedDoc, empData) {
   const firebaseUid = `agent_${matchedDoc.id}`;
   const empEmail = sanitizeString(empData.email || '', 160).toLowerCase();
@@ -1498,16 +1541,26 @@ router.post('/agent/login', agentLoginLimiter, async (req, res) => {
     const snap = await db.collection('Employees').get();
     const normalizedInput = cleanName.toLowerCase();
 
-    let matchedDoc = null;
+    const matchingDocs = [];
     for (const docSnap of snap.docs) {
       const data = docSnap.data() || {};
       const docName = String(data.name || '').trim().toLowerCase();
       const docEmail = String(data.email || '').trim().toLowerCase();
       if (docName === normalizedInput || (docEmail && docEmail === normalizedInput)) {
-        matchedDoc = docSnap;
-        break;
+        matchingDocs.push(docSnap);
       }
     }
+
+    // Prefer active employees (and email-matching ones when email is supplied) over deactivated duplicates
+    const matchedDoc =
+      (cleanEmail &&
+        matchingDocs.find((d) => {
+          const dt = d.data() || {};
+          return dt.active !== false && String(dt.email || '').trim().toLowerCase() === cleanEmail;
+        })) ||
+      matchingDocs.find((d) => (d.data() || {}).active !== false) ||
+      matchingDocs[0] ||
+      null;
 
     if (!matchedDoc) {
       return fail(res, 401, 'Invalid Agent Name or Access PIN.');

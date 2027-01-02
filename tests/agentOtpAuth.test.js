@@ -181,12 +181,17 @@ require.cache[require.resolve('../models/LiveOffer')] = { exports: { find: () =>
 require.cache[require.resolve('../models/PaymentConfig')] = { exports: { findOne: () => fakeChain(null) } };
 require.cache[require.resolve('../models/Exam')] = { exports: { findOne: () => fakeChain(null) } };
 require.cache[require.resolve('../models/CustomPaymentRequest')] = { exports: { findOne: () => fakeChain(null) } };
-const { formatErrorDetail } = require('../utils/mailer');
+const {
+  formatErrorDetail,
+  getEmailTransportDiagnostics,
+  sendTransactionalEmail,
+} = require('../utils/mailer');
 assert.equal(formatErrorDetail(new AggregateError([Object.assign(new Error(''), { code: 'ETIMEDOUT' })], '')), 'ETIMEDOUT');
 
 require.cache[require.resolve('../utils/mailer')] = {
   exports: {
     isEmailTransportConfigured: () => true,
+    getEmailTransportDiagnostics: () => ({ configured: true, providers: ['brevo'], senderHint: 'no***@edufills.com' }),
     formatErrorDetail,
     sendTransactionalEmail: async (payload) => {
       sentEmails.push(payload);
@@ -342,6 +347,81 @@ function dispatch(app, method, path, body, token) {
   r = await dispatch(app, 'GET', '/agent/me', {}, 'mfa-verified-agent');
   assert.equal(r.status, 200);
   assert.equal(r.data.agent.email, 'legacy.agent@gmail.com');
+
+  // 13. Duplicate deactivated employee with same name does not shadow active employee
+  employees.set('emp_old_dup', {
+    name: 'Active Duplicate',
+    email: 'old@gmail.com',
+    pinHash: await hashSecret('9999'),
+    active: false,
+  });
+  employees.set('emp_new_dup', {
+    name: 'Active Duplicate',
+    email: 'new.active@gmail.com',
+    pinHash: await hashSecret('1122'),
+    active: true,
+  });
+  r = await dispatch(app, 'POST', '/agent/login', {
+    name: 'Active Duplicate',
+    email: 'new.active@gmail.com',
+    pin: '1122',
+  });
+  assert.equal(r.status, 200);
+  assert.equal(r.data.otpRequired, true);
+
+  // 14. Admin email diagnostics & test-email endpoints enforce admin auth and work when authorized
+  r = await dispatch(app, 'GET', '/admin/email-status', {});
+  assert.equal(r.status, 401);
+  r = await dispatch(app, 'GET', '/admin/email-status', {}, 'admin-tok');
+  assert.equal(r.status, 200);
+  assert.equal(r.data.configured, true);
+
+  r = await dispatch(app, 'POST', '/admin/test-email', { to: 'admin@edufill.com' }, 'admin-tok');
+  assert.equal(r.status, 200);
+
+  // 15. Verify real mailer.js provider diagnostics, webhook HTML guard, and provider fallback
+  const origFetch = globalThis.fetch;
+  const origEnv = { ...process.env };
+  try {
+    process.env.RESEND_API_KEY = 're_test_key';
+    process.env.BREVO_API_KEY = 'xkeysib-test-key';
+    process.env.BREVO_SENDER_EMAIL = 'security@edufills.com';
+    const diag = getEmailTransportDiagnostics();
+    assert.equal(diag.configured, true);
+    assert.deepEqual(diag.providers, ['resend', 'brevo']);
+    assert.equal(diag.senderHint, 'se******@edufills.com');
+
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('resend.com')) {
+        return new Response(JSON.stringify({ message: 'You can only send testing emails to your own email address' }), { status: 403 });
+      }
+      if (String(url).includes('brevo.com')) {
+        return new Response(JSON.stringify({ messageId: 'brevo_msg_1' }), { status: 201 });
+      }
+      return new Response('<html>Login Required</html>', { status: 200 });
+    };
+    const fallbackRes = await sendTransactionalEmail({
+      to: 'agent@gmail.com',
+      subject: 'OTP',
+      text: '123456',
+      html: '<p>123456</p>',
+    });
+    assert.equal(fallbackRes.provider, 'brevo');
+
+    delete process.env.RESEND_API_KEY;
+    delete process.env.BREVO_API_KEY;
+    process.env.MAIL_WEBHOOK_URL = 'https://script.google.com/macros/s/test/exec';
+    await assert.rejects(
+      () => sendTransactionalEmail({ to: 'agent@gmail.com', subject: 'OTP', text: '123456' }),
+      /HTML page instead of JSON/i
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    for (const k of ['RESEND_API_KEY', 'BREVO_API_KEY', 'BREVO_SENDER_EMAIL', 'MAIL_WEBHOOK_URL']) {
+      if (origEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = origEnv[k];
+    }
+  }
 
   console.log('ALL AGENT 2FA OTP TESTS PASSED');
 })().catch((err) => {
